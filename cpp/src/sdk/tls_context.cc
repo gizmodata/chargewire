@@ -337,12 +337,16 @@ TlsContext::TlsContext(const TlsOptions& options) : options_(options) {
   // would be: the next look compares against what was loaded).
   for (const std::string& path : {options_.certificate_chain_file, options_.private_key_file,
                                   options_.client_ca_file, options_.client_crl_file}) {
-    if (!path.empty()) watched_.push_back({path});
+    if (path.empty()) continue;
+    Watched watched;
+    watched.path = path;
+    watched_.push_back(std::move(watched));
   }
   for (Watched& file : watched_) {
     std::error_code ec;
     file.mtime = std::filesystem::last_write_time(file.path, ec);
     file.size = ec ? 0 : std::filesystem::file_size(file.path, ec);
+    file.target = ec ? std::filesystem::path() : std::filesystem::canonical(file.path, ec);
   }
   if (!options_.client_crl_file.empty()) {
     if (options_.on_crl_reload) {
@@ -407,16 +411,20 @@ void TlsContext::MaybeReload() {
   for (std::size_t i = 0; i < watched_.size(); ++i) {
     const Watched& file = watched_[i];
     std::error_code ec;
-    Watched seen{file.path};
+    Watched seen;
+    seen.path = file.path;
     seen.mtime = std::filesystem::last_write_time(file.path, ec);
     seen.size = ec ? 0 : std::filesystem::file_size(file.path, ec);
+    if (!ec) seen.target = std::filesystem::canonical(file.path, ec);
     if (ec) {
       if (options_.on_crl_reload) {
         options_.on_crl_reload(false, "cannot read " + file.path + " (" + ec.message() + "); the one loaded stays in force");
       }
       return;  // a file mid-replacement: look again next time
     }
-    if (seen.mtime != file.mtime || seen.size != file.size) changed.emplace_back(i, seen);
+    if (seen.mtime != file.mtime || seen.size != file.size || seen.target != file.target) {
+      changed.emplace_back(i, seen);
+    }
   }
   if (changed.empty()) return;
   // Named as what changed: the CRL alone (the common case, with its own wording), or the

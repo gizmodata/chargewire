@@ -82,8 +82,8 @@ struct TlsBio {
   }
 };
 
-TlsStream::TlsStream(next_layer_type next, SSL_CTX* context)
-    : next_(std::move(next)), send_done_(next_.get_executor()) {
+TlsStream::TlsStream(next_layer_type next, SSL_CTX* context, Clock::duration write_timeout)
+    : next_(std::move(next)), write_timeout_(write_timeout), send_done_(next_.get_executor()) {
   ssl_ = SSL_new(context);
   if (ssl_ == nullptr) throw std::runtime_error("SSL_new failed");
   BIO* bio = BIO_new(TlsBio::Method());
@@ -92,7 +92,8 @@ TlsStream::TlsStream(next_layer_type next, SSL_CTX* context)
     throw std::runtime_error("BIO_new failed");
   }
   BIO_set_data(bio, this);
-  BIO_up_ref(bio);  // SSL_set_bio takes one reference for reading and one for writing
+  // One BIO for both directions: SSL_set_bio takes the one reference BIO_new gave (two only
+  // for two different BIOs), and SSL_free frees it.
   SSL_set_bio(ssl_, bio, bio);
   SSL_set_accept_state(ssl_);
 }

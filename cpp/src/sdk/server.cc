@@ -13,6 +13,8 @@
 
 namespace chargewire {
 
+std::shared_ptr<detail::AliasRegistry> MakeAliasRegistry() { return std::make_shared<detail::AliasRegistry>(); }
+
 using namespace detail;
 
 namespace {
@@ -53,6 +55,7 @@ class Server::Impl {
                tokens,
                tokens ? nullptr : std::make_shared<TokenStore>(options.token_lifetime),
                {},
+               options.aliases ? options.aliases : std::make_shared<detail::AliasRegistry>(),
                {},
                RetainedQuota(options.retained_bytes_per_principal)},
         api_(state_),
@@ -188,11 +191,21 @@ class Server::Impl {
                                                                          : CancelReason::kCancelled);
   }
 
-  bool EndSession(const std::string& id, const Error& why) {
+  bool EndSession(const std::string& id, const Error& why, bool once_answered) {
     auto session = state_.sessions.Get(id);
     if (!session || !session->End(why)) return false;
-    // On the session's strand, so after the engine call it is running (which a cancel
-    // stops): then nothing runs in it, its results are freed and its engine goes.
+    if (once_answered) {
+      net::co_spawn(io_, TearDownOnceAnswered(session, why), net::detached);
+    } else {
+      TearDown(session, why);
+    }
+    return true;
+  }
+
+ private:
+  // An ended session's teardown: on its strand, so after the engine call it is running
+  // (which a cancel stops); then nothing runs in it, its results are freed and its engine goes.
+  void TearDown(const std::shared_ptr<Session>& session, const Error& why) {
     net::post(session->strand(), [this, session, why] {
       session->Close(CancelReason::kKilled);
       state_.sessions.Retire(session->id(), session->owner(), why,
@@ -200,10 +213,20 @@ class Server::Impl {
                                                                       std::chrono::minutes(15)));
       session->DestroyEngine();
     });
-    return true;
   }
 
- private:
+  // TearDown once no request on the session is being answered (at most kAnsweredWait).
+  Task<void> TearDownOnceAnswered(std::shared_ptr<Session> session, Error why) {
+    const auto deadline = Clock::now() + kAnsweredWait;
+    net::steady_timer timer(io_);
+    while (session->Answering() && Clock::now() < deadline) {
+      timer.expires_after(std::chrono::milliseconds(20));
+      co_await timer.async_wait(net::use_awaitable);
+    }
+    TearDown(session, why);
+  }
+  static constexpr std::chrono::seconds kAnsweredWait{30};
+
   // Lets running statements finish within `grace`, then stops (spec §11.1).
   Task<void> FinishDraining(std::chrono::seconds grace) {
     const auto deadline = Clock::now() + grace;
@@ -232,6 +255,7 @@ class Server::Impl {
   }
 
   void ScheduleSweep() {
+    last_sweep_ = Clock::now();
     sweep_timer_.expires_after(kSweepInterval);
     sweep_timer_.async_wait([this](boost::system::error_code ec) {
       if (ec) {
@@ -257,7 +281,14 @@ class Server::Impl {
         std::format("the session had no request for {} s (session_idle_timeout) while it held a "
                     "transaction open, and was ended; its transaction was rolled back",
                     state_.options.session_idle_timeout.count()));
+    // A sweep far later than due means the server did not run meanwhile (its process was
+    // stopped, its host asleep: a laptop's lid closed for longer than the idle timeout ended
+    // every session at once). Its clients were not idle for that time: each session's idle
+    // time leaves it out. A sweep a little late (a busy host) is not counted.
+    const auto late = Clock::now() - last_sweep_ - kSweepInterval;
+    const bool suspended = late > kSweepInterval;
     for (auto& session : state_.sessions.All()) {
+      if (suspended) session->Excuse(late);
       for (const auto& statement : session->Statements()) {
         statement->ExpireIfDue(now);
       }
@@ -320,6 +351,7 @@ class Server::Impl {
   HttpServer http_;
   std::unique_ptr<HttpServer> health_http_;
   net::steady_timer sweep_timer_;
+  Clock::time_point last_sweep_ = Clock::now();  // when the sweep timer was last set
   std::vector<std::thread> threads_;
   uint16_t port_ = 0;
 
@@ -355,7 +387,9 @@ std::optional<std::size_t> Server::CancelSession(const std::string& session_id, 
   return impl_->CancelSession(session_id, reason);
 }
 
-bool Server::EndSession(const std::string& session_id, const Error& why) { return impl_->EndSession(session_id, why); }
+bool Server::EndSession(const std::string& session_id, const Error& why, bool once_answered) {
+  return impl_->EndSession(session_id, why, once_answered);
+}
 
 void InitializeProcess() { OPENSSL_init_crypto(OPENSSL_INIT_NO_ATEXIT, nullptr); }
 

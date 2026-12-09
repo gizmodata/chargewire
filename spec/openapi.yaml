@@ -1926,6 +1926,10 @@ components:
           $ref: "#/components/schemas/Problem"
         cancel_reason:
           $ref: "#/components/schemas/CancelReason"
+        distribution:
+          description: "An engine's own account of a statement it ran across several servers (spec §6.2, engine details): where its parts ran and how they stand, in the engine's shape. Absent for a statement that ran on one server."
+          type: object
+          additionalProperties: true
       allOf:
         - if:
             properties:

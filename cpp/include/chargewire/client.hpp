@@ -46,6 +46,21 @@ struct TlsOptions {
   // Mutual TLS: the client's certificate chain and private key (PEM).
   std::string cert_file;
   std::string key_file;
+  // PEM file of certificate revocation lists (one or more): the server's certificate and every
+  // CA certificate above it are checked against them, and one that is revoked, or whose issuer
+  // has no CRL in the file, is refused. Read when the client is made: a client made after the
+  // file changed reads it again. Empty: no revocation check.
+  std::string crl_file;
+  // Asked once the server's certificate chain verifies, with the certificate's URI subject
+  // alternative names and its subject common name: a non-empty answer refuses the connection
+  // (code server_certificate_refused) with that reason. Unset: any certificate that verifies.
+  std::function<std::string(const std::vector<std::string>& uri_names, const std::string& common_name)>
+      check_server_certificate;
+  // Told why, each time a server's certificate is refused (it does not verify, is revoked, or
+  // check_server_certificate refused it); the connection then fails with server_certificate_refused.
+  // With neither this nor check_server_certificate set, a certificate that does not verify fails
+  // the connection with client_tls_failed, as without them.
+  std::function<void(const std::string& why)> on_server_certificate_refused;
 };
 
 // Where a wait on a resuming server stands (ConnectOptions::on_resuming, spec §11.2).
@@ -208,6 +223,15 @@ struct StatementOptions {
   // Called on a monitoring thread once results open; exceptions are ignored.
   // Uses an asynchronous submission, then streams without forcing result retention.
   std::function<void(const StatementDocument&)> on_progress;
+  // Chargewire-Result-Locations: remote (spec §6.2): the client reads a partition another
+  // server holds at its location, with this statement's ids and the same token. Off, a
+  // server never hands out such a partition.
+  bool follow_locations = false;
+  // Chargewire-Serve-As: <session_id>/<statement_id>/<partition> (spec §6.2): this
+  // statement's result is a partition of that statement of the asking server's, served
+  // under those ids. For a server submitting to another over a listener that takes it; a
+  // client never sets it.
+  std::string serve_as;
 };
 
 // The record batches of a result, read from the network as they arrive. A stream that
@@ -369,6 +393,13 @@ class Session {
   // Ends the session (§5.4). Later calls fail. Never signs in, gives up after 3 s (a server
   // resuming included), and ignores errors: a session the server no longer has is ended.
   void Close();
+  // Lets go of the session without ending it on the server: nothing is sent, the session's
+  // connection is closed, and later calls fail as after Close (which then sends nothing
+  // either, the destructor's included). For a caller that knows the server is not answering
+  // (its wait check said so, SetWaitCheck), where Close would ask it once more and wait for
+  // that. The server ends the session itself when it has idled out (§5.7), or when it is
+  // asked to by the session's id (Client::EndSession), once it answers again.
+  void Abandon();
 
  private:
   std::shared_ptr<SessionCore> core_;
@@ -439,12 +470,30 @@ class Client {
   // at creation or, with lazy connect, at that first request. A session that replaces a lost
   // read-only one is created the same way.
   std::unique_ptr<Session> CreateSession(const json::object& options = {});
+  // Ends a session by its id (§5.4), for one that no Session holds any more: a session let
+  // go of with Session::Abandon while the server was not answering, ended when the server
+  // answers again. As a close: sent with the token the client has (never signs in), on a
+  // connection of the client's, and given up after 3 s. A session the server no longer has
+  // is ended. Throws Error when the server did not answer in that time, or refused.
+  void EndSession(const std::string& session_id);
 
   // How many connections this client has opened. A session's connection, and a partition
   // stream's, go back to the client when their last response was read to the end, and the
   // next session or stream takes one of those instead of opening a new one; so a client
   // that opens sessions one after another opens one connection.
   uint64_t connections_opened() const;
+
+  // A say in how long this client's calls wait for the server. While a call waits (for an
+  // answer to begin, or for more of a result stream), `check` runs on the waiting thread
+  // every `every`, with how long the server has sent nothing. It returns "" to wait on, or
+  // why to give up: the connection is then closed and the call throws Error
+  // client_wait_abandoned (status 0) with that text as its detail. What a caller that knows
+  // more than the socket does uses it for: whether the server still answers elsewhere, or
+  // whether anyone still wants the answer. Not asked while a connection is being opened
+  // (connect_timeout bounds that). May be set from any thread, also while calls wait: those
+  // that began to wait under a check ask the new one from their next turn; an empty `check`
+  // ends the asking.
+  void SetWaitCheck(std::chrono::milliseconds every, std::function<std::string(std::chrono::milliseconds)> check);
 
  private:
   std::shared_ptr<ClientCore> core_;

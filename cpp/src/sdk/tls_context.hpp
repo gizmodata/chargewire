@@ -93,6 +93,9 @@ class TlsContext {
     std::string path;
     std::filesystem::file_time_type mtime{};
     std::uintmax_t size = 0;
+    // The file the path leads to, through any symlinks: a Kubernetes Secret volume's update
+    // swaps a `..data` symlink to new files, which may have the old ones' size and time.
+    std::filesystem::path target;
   };
   std::vector<Watched> watched_;
 };

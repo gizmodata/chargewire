@@ -3,7 +3,9 @@
 #include "legacy_dialect.hpp"
 
 #include <openssl/err.h>
+#include <openssl/pem.h>
 #include <openssl/ssl.h>
+#include <openssl/x509v3.h>
 
 #include <algorithm>
 #include <cctype>
@@ -184,6 +186,103 @@ std::optional<std::string> FindSystemCaCertFile() {
   return std::nullopt;
 }
 
+namespace {
+
+// The server-certificate check a context was made with (TlsOptions::check_server_certificate),
+// kept in the context's own data so that every connection made with it asks it.
+struct ServerCertificateCheck {
+  std::function<std::string(const std::vector<std::string>&, const std::string&)> check;
+  std::function<void(const std::string&)> on_refused;
+};
+
+int ServerCertificateCheckIndex() {
+  static const int index = SSL_CTX_get_ex_new_index(
+      0, nullptr, nullptr, nullptr, [](void*, void* data, CRYPTO_EX_DATA*, int, long, void*) {
+        delete static_cast<ServerCertificateCheck*>(data);
+      });
+  return index;
+}
+
+const ServerCertificateCheck* ServerCertificateCheckOf(const ssl::context& context) {
+  return static_cast<const ServerCertificateCheck*>(
+      SSL_CTX_get_ex_data(const_cast<ssl::context&>(context).native_handle(), ServerCertificateCheckIndex()));
+}
+
+// The CRLs of `path` into `store`: for each issuer the newest (by CRL number, else by its last
+// update), a delta CRL refused; then every certificate of a verified chain is checked.
+void LoadCrls(X509_STORE* store, const std::string& path) {
+  BIO* bio = BIO_new_file(path.c_str(), "r");
+  if (bio == nullptr) throw Error(0, "client_tls_failed", "cannot read the CRL file " + path);
+  std::vector<X509_CRL*> crls;
+  while (X509_CRL* crl = PEM_read_bio_X509_CRL(bio, nullptr, nullptr, nullptr)) crls.push_back(crl);
+  ERR_clear_error();
+  BIO_free(bio);
+  struct Free {
+    std::vector<X509_CRL*>& crls;
+    ~Free() {
+      for (X509_CRL* crl : crls) X509_CRL_free(crl);
+    }
+  } free_all{crls};
+  if (crls.empty()) throw Error(0, "client_tls_failed", "the CRL file " + path + " holds no CRL");
+  auto number = [](X509_CRL* crl) {
+    ASN1_INTEGER* n = static_cast<ASN1_INTEGER*>(X509_CRL_get_ext_d2i(crl, NID_crl_number, nullptr, nullptr));
+    long value = n ? ASN1_INTEGER_get(n) : -1;
+    ASN1_INTEGER_free(n);
+    return value;
+  };
+  std::vector<X509_CRL*> kept;
+  for (X509_CRL* crl : crls) {
+    if (void* delta = X509_CRL_get_ext_d2i(crl, NID_delta_crl, nullptr, nullptr)) {
+      ASN1_INTEGER_free(static_cast<ASN1_INTEGER*>(delta));
+      throw Error(0, "client_tls_failed", "the CRL file " + path + " holds a delta CRL, which is not supported");
+    }
+    auto same = std::find_if(kept.begin(), kept.end(),
+                             [&](X509_CRL* other) { return X509_NAME_cmp(X509_CRL_get_issuer(other), X509_CRL_get_issuer(crl)) == 0; });
+    if (same == kept.end()) {
+      kept.push_back(crl);
+      continue;
+    }
+    const long a = number(crl), b = number(*same);
+    const bool newer = a != b ? a > b : ASN1_TIME_compare(X509_CRL_get0_lastUpdate(crl), X509_CRL_get0_lastUpdate(*same)) > 0;
+    if (newer) *same = crl;
+  }
+  for (X509_CRL* crl : kept) {
+    if (X509_STORE_add_crl(store, crl) != 1) throw Error(0, "client_tls_failed", "cannot use a CRL of " + path);
+  }
+  X509_STORE_set_flags(store, X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL);
+}
+
+}  // namespace
+
+static std::string CheckServerCertificate(const ssl::context& context, X509* leaf) {
+  const auto* found = ServerCertificateCheckOf(context);
+  if (found == nullptr || !found->check) return {};
+  std::vector<std::string> uris;
+  if (auto* names = static_cast<GENERAL_NAMES*>(X509_get_ext_d2i(leaf, NID_subject_alt_name, nullptr, nullptr))) {
+    for (int i = 0; i < sk_GENERAL_NAME_num(names); ++i) {
+      const GENERAL_NAME* name = sk_GENERAL_NAME_value(names, i);
+      if (name->type != GEN_URI) continue;
+      const ASN1_IA5STRING* uri = name->d.uniformResourceIdentifier;
+      uris.emplace_back(reinterpret_cast<const char*>(ASN1_STRING_get0_data(uri)), static_cast<std::size_t>(ASN1_STRING_length(uri)));
+    }
+    GENERAL_NAMES_free(names);
+  }
+  std::string common_name;
+  // `auto`: on Windows, <wincrypt.h> (included above) defines X509_NAME as a macro.
+  if (auto* subject = X509_get_subject_name(leaf)) {
+    const int at = X509_NAME_get_index_by_NID(subject, NID_commonName, -1);
+    if (at >= 0) {
+      const ASN1_STRING* data = X509_NAME_ENTRY_get_data(X509_NAME_get_entry(subject, at));
+      common_name.assign(reinterpret_cast<const char*>(ASN1_STRING_get0_data(data)), static_cast<std::size_t>(ASN1_STRING_length(data)));
+    }
+  }
+  try {
+    return found->check(uris, common_name);
+  } catch (const std::exception& e) {
+    return std::string("the certificate could not be checked: ") + e.what();
+  }
+}
+
 std::shared_ptr<ssl::context> MakeTlsContext(const TlsOptions& options) {
   auto context = std::make_shared<ssl::context>(ssl::context::tls_client);
   SSL_CTX_set_min_proto_version(context->native_handle(), TLS1_2_VERSION);
@@ -209,6 +308,11 @@ std::shared_ptr<ssl::context> MakeTlsContext(const TlsOptions& options) {
 #else
       context->set_default_verify_paths();
 #endif
+    }
+    if (!options.crl_file.empty()) LoadCrls(SSL_CTX_get_cert_store(context->native_handle()), options.crl_file);
+    if (options.check_server_certificate || options.on_server_certificate_refused) {
+      SSL_CTX_set_ex_data(context->native_handle(), ServerCertificateCheckIndex(),
+                          new ServerCertificateCheck{options.check_server_certificate, options.on_server_certificate_refused});
     }
   }
   if (!options.cert_file.empty() || !options.key_file.empty()) {
@@ -371,14 +475,70 @@ template <class Op>
 boost::system::error_code Transport::Run(Op&& op) {
   boost::system::error_code result = net::error::operation_aborted;
   bool done = false;
+  // With a wait check, a timer beside the operation asks every so often whether to wait on.
+  // The wait counts from when this operation began: a read that brought bytes has ended,
+  // so it is the time in which the server sent nothing (or took nothing of a write). The
+  // timer outlives the operation, so that a stream read in many small operations arms it
+  // once a turn and not once a read.
+  const std::chrono::milliseconds every =
+      connected_ && wait_check_ ? wait_check_->every() : std::chrono::milliseconds(0);
+  waiting_ = every.count() > 0;
+  gave_up_.clear();
+  if (waiting_) {
+    wait_started_ = std::chrono::steady_clock::now();
+    if (!wait_armed_) ArmWaitCheck(every);
+  }
   op([&](boost::system::error_code ec, auto&&...) {
     result = ec;
     done = true;
   });
   io_.restart();
-  io_.run();
+  while (!done && io_.run_one() > 0) {
+  }
+  // What the operation left ready to run (the handler of a deadline it cancelled) runs with
+  // the next operation, or when the connection is dropped: polling for it here cost a turn
+  // of the reactor per read.
+  waiting_ = false;
+  if (!gave_up_.empty() && (!done || result)) {
+    const std::string why = std::move(gave_up_);
+    gave_up_.clear();
+    Drop();
+    throw Error(0, "client_wait_abandoned", why);
+  }
   if (!done) result = net::error::operation_aborted;
   return result;
+}
+
+void Transport::ArmWaitCheck(std::chrono::milliseconds after) {
+  wait_armed_ = true;
+  wait_timer_.expires_after(after);
+  wait_timer_.async_wait([this](boost::system::error_code ec) {
+    wait_armed_ = false;
+    // No operation waits now: the next one that does arms the timer again.
+    if (ec || !waiting_) return;
+    const std::chrono::milliseconds every = wait_check_ ? wait_check_->every() : std::chrono::milliseconds(0);
+    if (every.count() <= 0) return;
+    const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - wait_started_);
+    if (waited < every) {
+      // Armed under an earlier operation: this one's first turn ends later.
+      ArmWaitCheck(every - waited);
+      return;
+    }
+    gave_up_ = wait_check_->Ask(waited);
+    if (gave_up_.empty()) {
+      ArmWaitCheck(every);
+      return;
+    }
+    // Closing the socket ends the operation (operation_aborted), and with it the run.
+    boost::system::error_code ignored;
+    if (secure_) {
+      beast::get_lowest_layer(*secure_).socket().shutdown(tcp::socket::shutdown_both, ignored);
+      beast::get_lowest_layer(*secure_).close();
+    } else if (plain_) {
+      plain_->socket().shutdown(tcp::socket::shutdown_both, ignored);
+      plain_->close();
+    }
+  });
 }
 
 template <class F>
@@ -464,14 +624,50 @@ void Transport::Connect() {
       Drop();
       throw Error(0, "client_tls_failed", "cannot set the TLS server name for " + host_);
     }
+    // Why the server's certificate was refused here (its revocation, the caller's check), if it was.
+    auto refusal = std::make_shared<std::string>();
     if (SSL_CTX_get_verify_mode(tls_->native_handle()) != SSL_VERIFY_NONE) {
-      secure_->set_verify_callback(ssl::host_name_verification(tls_name));
+      secure_->set_verify_callback([host_check = ssl::host_name_verification(tls_name), tls = tls_, refusal](
+                                       bool preverified, ssl::verify_context& verify) mutable {
+        X509_STORE_CTX* store = verify.native_handle();
+        if (!preverified) {
+          if (refusal->empty()) {
+            const int error = X509_STORE_CTX_get_error(store);
+            *refusal = error == X509_V_ERR_CERT_REVOKED ? std::string("its certificate is revoked")
+                                                         : std::string(X509_verify_cert_error_string(error));
+          }
+          return false;
+        }
+        if (!host_check(preverified, verify)) {
+          if (refusal->empty()) *refusal = "its certificate does not name the host";
+          return false;
+        }
+        if (X509_STORE_CTX_get_error_depth(store) == 0) {
+          if (std::string why = CheckServerCertificate(*tls, X509_STORE_CTX_get_current_cert(store)); !why.empty()) {
+            *refusal = std::move(why);
+            return false;
+          }
+        }
+        return true;
+      });
     }
     lowest.expires_after(connect_timeout_);
     ec = Run([&](auto handler) { secure_->async_handshake(ssl::stream_base::client, std::move(handler)); });
     if (ec) {
       Drop();
       if (ec == beast::error::timeout) throw Error(0, "client_tls_failed", "the TLS handshake with " + Origin() + " timed out");
+      // A caller that asked about refusals (check_server_certificate, on_server_certificate_refused)
+      // is told, and gets server_certificate_refused; any other caller gets the TLS failure as
+      // before (client_tls_failed, OpenSSL's reason).
+      if (const auto* found = ServerCertificateCheckOf(*tls_); found != nullptr && !refusal->empty()) {
+        if (found->on_refused) {
+          try {
+            found->on_refused(*refusal);
+          } catch (...) {
+          }
+        }
+        throw Error(0, "server_certificate_refused", "the server at " + Origin() + " was refused: " + *refusal);
+      }
       throw TlsFailure(ec, Origin(), "the TLS handshake with");
     }
   }

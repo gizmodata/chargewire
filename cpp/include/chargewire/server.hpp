@@ -16,6 +16,10 @@
 
 #include "chargewire/backend.hpp"
 
+namespace chargewire::detail {
+class AliasRegistry;  // src/sdk/sessions.hpp: statements served under another server's ids
+}
+
 namespace chargewire {
 
 // Where the client_certificate grant (spec §4.4) takes a certificate's identity from.
@@ -231,12 +235,25 @@ struct ServerOptions {
   std::chrono::seconds default_wait{5};  // submit without Prefer: wait / respond-async
   std::chrono::seconds max_wait{60};     // cap on Prefer: wait
   std::chrono::seconds health_timeout{5};
+  // A client that takes none of a response (a result stream it stopped reading) for this
+  // long is dropped, and an unretained result's statement cancelled with it. Counted from
+  // the last bytes the client took, so a slow reader that keeps reading is never dropped.
+  std::chrono::milliseconds write_timeout{60000};
   // Applies when a request sets no Chargewire-Statement-Timeout. 0: none.
   std::chrono::milliseconds default_statement_timeout{0};
   std::size_t retained_bytes_per_principal = std::size_t{1} << 30;
   // Partitioned results (spec §6.10): the most partitions one result is split into when
   // a client asks (Chargewire-Result-Partitions). 1: never split.
   std::size_t max_result_partitions = 32;
+  // Partitions held by other servers (spec §6.2, capability result_locations, which the
+  // backend declares): a request on this listener may name, in Chargewire-Serve-As
+  // ("<session_id>/<statement_id>/<partition>"), the ids under which another server's
+  // client reads this statement's result; for a cluster's node-to-node listener, never a
+  // public one. The aliases live in `aliases`, which the listeners of one process share
+  // (the coordinator registers over one, the client reads over another); null: this
+  // server's own.
+  bool serve_as_aliases = false;
+  std::shared_ptr<detail::AliasRegistry> aliases;  // MakeAliasRegistry(), given to each listener
 
   std::vector<std::string> cors_allowed_origins;  // empty: no cross-origin access
 
@@ -353,6 +370,9 @@ enum class SessionCancelReason {
 // still winding down) would otherwise crash in its thread-local RNG cleanup.
 void InitializeProcess();
 
+// An alias table for ServerOptions::aliases: one, shared by the listeners of a process.
+std::shared_ptr<detail::AliasRegistry> MakeAliasRegistry();
+
 class Server {
  public:
   // `tokens` may be null: the SDK then issues random in-memory tokens, valid for
@@ -396,8 +416,11 @@ class Server {
   // is running has stopped (cancel it first: this waits for it), its retained results are
   // freed and its engine session is destroyed, on its engine strand. A DELETE of the
   // session is then answered 204. Returns false when there is no such session (or it is
-  // already ending).
-  bool EndSession(const std::string& session_id, const Error& why);
+  // already ending). With `once_answered`, the teardown also waits (up to 30 s) until no
+  // request on the session is still being answered: for a session whose own statement led
+  // to its end (its user changed their password, say), so that statement's response reaches
+  // the client whole instead of being cut off.
+  bool EndSession(const std::string& session_id, const Error& why, bool once_answered = false);
 
  private:
   class Impl;

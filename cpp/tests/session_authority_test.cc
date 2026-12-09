@@ -10,7 +10,10 @@
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 #include <boost/json.hpp>
+#include <map>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -77,7 +80,7 @@ class SessionAuthority : public ::testing::Test {
     chargewire::ServerOptions options;
     options.host = "127.0.0.1";
     server_ = std::make_unique<chargewire::Server>(options, std::make_shared<Engine>(),
-                                                std::make_shared<AuthorityByPassword>());
+                                                std::make_shared<AuthorityByPassword>(), tokens_);
     server_->Start();
   }
   void TearDown() override {
@@ -155,6 +158,7 @@ class SessionAuthority : public ::testing::Test {
     return out;
   }
 
+  std::shared_ptr<chargewire::TokenService> tokens_;  // null: the SDK's own
   std::unique_ptr<chargewire::Server> server_;
 };
 
@@ -214,6 +218,133 @@ TEST_F(SessionAuthority, AnIdempotencyKeyIsScopedToTheAuthority) {
                             R"({"sql": "SELECT 1"})", {{"Idempotency-Key", "key-1"}});
   ASSERT_LT(other.status, 300) << other.body;
   EXPECT_NE(std::string(json::parse(other.body).at("statement_id").as_string()), original) << other.body;
+}
+
+// Tokens a backend can make stale: after Change(name), every token issued to that name
+// before is refused with reason credentials_changed (as after a password change), and
+// Revoke(token) refuses one with token_revoked. With `offer_end`, ValidateToEndSession
+// answers for a token refused only with credentials_changed.
+class ChangingTokens : public chargewire::TokenService {
+ public:
+  explicit ChangingTokens(bool offer_end) : offer_end_(offer_end) {}
+  Issued Issue(const Principal& principal) override {
+    std::lock_guard lock(mutex_);
+    const std::string token = "token-" + std::to_string(++issued_);
+    tokens_[token] = {principal, generation_[principal.name], false};
+    return {token, std::chrono::seconds(3600)};
+  }
+  Principal Validate(std::string_view token) override {
+    std::lock_guard lock(mutex_);
+    const Entry& entry = Find(token);
+    if (entry.revoked) throw chargewire::Error::InvalidToken(chargewire::reason::kTokenRevoked, "revoked");
+    if (entry.generation != generation_[entry.principal.name]) {
+      throw chargewire::Error::InvalidToken(chargewire::reason::kCredentialsChanged, "the password changed");
+    }
+    return entry.principal;
+  }
+  std::optional<Principal> ValidateToEndSession(std::string_view token) override {
+    std::lock_guard lock(mutex_);
+    if (!offer_end_) return std::nullopt;
+    const Entry& entry = Find(token);
+    if (entry.revoked) return std::nullopt;
+    return entry.principal;
+  }
+  void Change(const std::string& name) {
+    std::lock_guard lock(mutex_);
+    generation_[name]++;
+  }
+  void Revoke(const std::string& token) {
+    std::lock_guard lock(mutex_);
+    tokens_.at(token).revoked = true;
+  }
+
+ private:
+  struct Entry {
+    Principal principal;
+    int generation = 0;
+    bool revoked = false;
+  };
+  const Entry& Find(std::string_view token) const {
+    auto it = tokens_.find(std::string(token));
+    if (it == tokens_.end()) throw chargewire::Error(chargewire::ErrorCode::kInvalidToken, "unknown token");
+    return it->second;
+  }
+  const bool offer_end_;
+  std::mutex mutex_;
+  int issued_ = 0;
+  std::map<std::string, Entry> tokens_;
+  std::map<std::string, int> generation_;
+};
+
+class CredentialsChanged : public SessionAuthority {
+ protected:
+  void SetUp() override {
+    tokens_ = changing_ = std::make_shared<ChangingTokens>(true);
+    SessionAuthority::SetUp();
+  }
+  std::shared_ptr<ChangingTokens> changing_;
+};
+
+// Issue: a client could not close a session it held once the user's password changed: the
+// token was refused (credentials_changed) on the DELETE too, and the session stayed until
+// it idled out. Such a token still ends its own sessions (spec §5.6), and does nothing else.
+TEST_F(CredentialsChanged, AStaleTokenStillEndsItsOwnSessionsAndNothingElse) {
+  const std::string stale = SignIn("full");
+  const std::string live = OpenSession(stale);
+  const std::string ended = OpenSession(stale);
+  const std::string other_authority = OpenSession(SignIn("readonly"));
+  changing_->Change("alice");
+  const std::string fresh = SignIn("full");
+  // Refused everywhere else, with the reason.
+  const Answer read = Send(http::verb::get, "/chargewire/v1/sessions/" + live, stale);
+  EXPECT_EQ(read.status, 401) << read.body;
+  EXPECT_EQ(json::parse(read.body).at("reason").as_string(), "credentials_changed") << read.body;
+  EXPECT_EQ(Send(http::verb::post, "/chargewire/v1/sessions", stale, "{}").status, 401);
+  // A session the server already ended for the change, and one it still has: both end.
+  ASSERT_TRUE(server_->EndSession(
+      ended, chargewire::Error::SessionEnded(chargewire::reason::kCredentialsChanged, "the password changed")));
+  for (const std::string& session : {live, ended}) {
+    const Answer closed = Send(http::verb::delete_, "/chargewire/v1/sessions/" + session, stale);
+    EXPECT_EQ(closed.status, 204) << session << ": " << closed.body;
+    const Answer gone = Send(http::verb::get, "/chargewire/v1/sessions/" + session, fresh);
+    EXPECT_EQ(gone.status, 404) << session << ": " << gone.body;
+    EXPECT_EQ(gone.code(), "session_not_found") << gone.body;
+  }
+  // Not another authority's session, nor one that isn't there.
+  for (const std::string& session : {other_authority, std::string("s_nosuchsession")}) {
+    const Answer refused = Send(http::verb::delete_, "/chargewire/v1/sessions/" + session, stale);
+    EXPECT_EQ(refused.status, 404) << session << ": " << refused.body;
+  }
+  EXPECT_EQ(Send(http::verb::get, "/chargewire/v1/sessions/" + other_authority, SignIn("readonly")).status, 200);
+}
+
+// The twins: a token refused for another reason (revoked) ends nothing, and neither does a
+// stale one when the token service doesn't offer ValidateToEndSession (the default).
+TEST_F(CredentialsChanged, ARevokedTokenEndsNothing) {
+  const std::string token = SignIn("full");
+  const std::string session = OpenSession(token);
+  changing_->Revoke(token);
+  const Answer refused = Send(http::verb::delete_, "/chargewire/v1/sessions/" + session, token);
+  EXPECT_EQ(refused.status, 401) << refused.body;
+  EXPECT_EQ(Send(http::verb::get, "/chargewire/v1/sessions/" + session, SignIn("full")).status, 200);
+}
+
+class CredentialsChangedNotOffered : public SessionAuthority {
+ protected:
+  void SetUp() override {
+    tokens_ = changing_ = std::make_shared<ChangingTokens>(false);
+    SessionAuthority::SetUp();
+  }
+  std::shared_ptr<ChangingTokens> changing_;
+};
+
+TEST_F(CredentialsChangedNotOffered, AStaleTokenEndsNothing) {
+  const std::string stale = SignIn("full");
+  const std::string session = OpenSession(stale);
+  changing_->Change("alice");
+  const Answer refused = Send(http::verb::delete_, "/chargewire/v1/sessions/" + session, stale);
+  EXPECT_EQ(refused.status, 401) << refused.body;
+  EXPECT_EQ(Send(http::verb::get, "/chargewire/v1/sessions/" + session, SignIn("full")).status, 200);
 }
 
 }  // namespace

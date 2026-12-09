@@ -35,6 +35,7 @@ class Statement {
  public:
   struct Config {
     bool retain = false;
+    bool remote_allowed = false;  // the request may be answered with partitions on other servers
     // An unretained result's producer runs ahead of its reader by this many bytes (split
     // over the partitions), and by at least two batches per partition.
     std::size_t unretained_buffer_bytes = 32 * 1024 * 1024;
@@ -61,6 +62,17 @@ class Statement {
   // Moves queued -> running. False if the statement was cancelled while queued.
   bool BeginRunning();
   void SetRows(std::shared_ptr<arrow::Schema> schema, bool finish_if_abandoned = false);
+  // Partitions 1 to n are held by other servers, at these base URLs (spec §6.2); every
+  // batch this server produces is partition 0's. Decides the split. After SetRows.
+  void SetRemotePartitions(std::vector<std::string> locations);
+  // Runs `on_release` once, when the statement is released (StatementOutcome::on_release).
+  void SetOnRelease(std::function<void()> on_release);
+  // The timer of the statement's timeout: cancelled when the statement ends (at once if it
+  // has), so a statement that is over is not held, nor waited for, until its timeout.
+  void SetTimeoutTimer(const std::shared_ptr<net::steady_timer>& timer);
+  // The base URL that holds `partition`, or empty for this server (and for no such partition).
+  std::string PartitionLocation(std::size_t partition) const;
+  bool RemoteAllowed() const { return config_.remote_allowed; }
   // Ends a statement that returns no rows: its result and its terminal state in one step, so
   // no reader ever finds an update result on a statement that is still running (spec §6.2).
   // The engine has done the statement's work by now, so a cancellation that was requested
@@ -169,6 +181,7 @@ class Statement {
   // One partition's batches (spec §6.10); a result the client didn't ask to split has
   // just partition 0.
   struct Partition {
+    std::string location;  // another server's base URL that holds it (spec §6.2); empty: this one
     std::deque<std::shared_ptr<arrow::RecordBatch>> batches;
     int64_t buffered_bytes = 0;  // of an unretained partition's batches, not yet read
     int64_t first_index = 0;  // index of batches.front(); grows as an unretained read consumes
@@ -200,6 +213,7 @@ class Statement {
 
   std::vector<Partition> partitions_{1};
   bool split_decided_ = false;  // partitions_ has its final size
+  bool remote_ = false;         // partitions past 0 are other servers' (SetRemotePartitions)
   // Batches produced before the split was decided, in result order.
   std::deque<std::shared_ptr<arrow::RecordBatch>> pending_;
   std::optional<Clock::time_point> first_pending_at_;
@@ -209,6 +223,8 @@ class Statement {
   bool produced_all_ = false;
 
   bool finish_if_abandoned_ = false;
+  std::function<void()> on_release_;  // taken (and run) by the first Release()
+  std::weak_ptr<net::steady_timer> timeout_timer_;  // cancelled by Terminate()
   bool abandoned_ = false;  // unretained, reader gone: batches are counted, not kept
   bool abandon_pending_ = false;  // abandoned before the outcome was known
   bool waiting_for_reader_ = false;

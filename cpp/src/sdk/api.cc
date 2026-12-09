@@ -188,6 +188,18 @@ auto WithQueryTag(EngineSession& engine, const std::optional<json::object>& tag,
   return run();
 }
 
+// Runs `run` with the engine told that the request's partitions may be held by other
+// servers (spec §6.2, Chargewire-Result-Locations: remote), and untold after.
+template <typename Fn>
+auto WithResultLocations(EngineSession& engine, Fn run) {
+  struct Told {
+    EngineSession& engine;
+    ~Told() { engine.SetResultLocations(false); }
+  } told{engine};
+  engine.SetResultLocations(true);
+  return run();
+}
+
 // Runs `run` with the engine told the id of the work it runs (a statement's, a prepared
 // statement's), and untold after.
 template <typename Fn>
@@ -356,7 +368,7 @@ Task<Response> Api::Handle(Request& request) {
           "Access-Control-Allow-Headers",
           "Authorization, Content-Type, Accept, Prefer, Idempotency-Key, "
           "Chargewire-Statement-Timeout, Chargewire-Retain-Result, Chargewire-Query-Tag, Chargewire-IPC-Compression, "
-          "Chargewire-Result-Partitions, Chargewire-Result-Order, If-None-Match");
+          "Chargewire-Result-Partitions, Chargewire-Result-Order, Chargewire-Result-Locations, If-None-Match");
       response.headers.emplace_back("Access-Control-Max-Age", "600");
     }
   }
@@ -566,6 +578,7 @@ Task<Response> Api::Discovery(Request&) {
   for (const char* sdk : {"long_poll", "ipc_compression_zstd", "ipc_compression_lz4_frame", "result_partitions"}) {
     capabilities.emplace_back(sdk);
   }
+  if (engine.result_locations) capabilities.emplace_back("result_locations");
   // client_certificate only where the server verifies client certificates and its tokens
   // can be bound to them (spec §4.4).
   json::array grants;
@@ -1048,10 +1061,54 @@ Principal Api::Authenticate(const Request& request, bool announce) const {
   return principal;
 }
 
+std::pair<std::shared_ptr<Session>, std::shared_ptr<Statement>> Api::OwnStatement(Request& request,
+                                                                                 const std::string& session_id,
+                                                                                 const std::string& statement_id,
+                                                                                 std::optional<int64_t> partition,
+                                                                                 bool* aliased) {
+  if (aliased) *aliased = false;
+  const Principal principal = Authenticate(request, false);
+  std::shared_ptr<Session> session;
+  try {
+    session = state_.sessions.Find(session_id, principal);
+  } catch (const Error& not_found) {
+    // Under result_locations, a statement of another server's read here under that
+    // server's ids (Chargewire-Serve-As), for the same principal (spec §6.2).
+    auto alias =
+        state_.aliases ? state_.aliases->Resolve(session_id, statement_id, partition, principal) : std::nullopt;
+    if (!alias) throw;
+    state_.tokens->Accepted(BearerToken(request.Header("Authorization")), principal);
+    TrackRequest(request, alias->first);
+    if (aliased) *aliased = true;
+    return {alias->first, alias->first->FindStatement(alias->second)};
+  }
+  state_.tokens->Accepted(BearerToken(request.Header("Authorization")), principal);
+  TrackRequest(request, session);
+  return {session, session->FindStatement(statement_id)};
+}
+
+std::optional<Principal> Api::EndingPrincipal(const Request& request, const Error& refusal) const {
+  if (refusal.code() != ErrorCode::kInvalidToken || refusal.reason() != reason::kCredentialsChanged) return std::nullopt;
+  auto principal = state_.tokens->ValidateToEndSession(BearerToken(request.Header("Authorization")));
+  if (!principal) return std::nullopt;
+  // The certificate binding holds as for any other request (spec §4.4).
+  if (!principal->certificate_thumbprint.empty() &&
+      (!request.client_certificate ||
+       !ConstantTimeEquals(principal->certificate_thumbprint, request.client_certificate->thumbprint))) {
+    return std::nullopt;
+  }
+  return principal;
+}
+
 std::shared_ptr<Session> Api::OwnSession(Request& request, const std::string& session_id) {
   const Principal principal = Authenticate(request, false);
   auto session = state_.sessions.Find(session_id, principal);
   state_.tokens->Accepted(BearerToken(request.Header("Authorization")), principal);
+  TrackRequest(request, session);
+  return session;
+}
+
+void Api::TrackRequest(Request& request, const std::shared_ptr<Session>& session) {
   struct Activity final : RequestCompletion {
     Activity(const std::shared_ptr<Session>& session, const Session::Client& client)
         : session_(session) {
@@ -1063,7 +1120,6 @@ std::shared_ptr<Session> Api::OwnSession(Request& request, const std::string& se
     std::weak_ptr<Session> session_;
   };
   request.completion = std::make_unique<Activity>(session, ClientOf(request));
-  return session;
 }
 
 Session::Client Api::ClientOf(const Request& request) {
@@ -1234,10 +1290,22 @@ Task<Response> Api::DeleteSession(Request& request, const std::string& session_i
   try {
     session = OwnSession(request, session_id);
   } catch (const Error& error) {
-    // A session the engine ended (spec §5.6): its client is done with it, and there is
-    // nothing left to free (or its teardown, under way, frees it).
-    if (error.code() != ErrorCode::kSessionEnded) throw;
-    state_.sessions.ForgetEnded(session_id, Authenticate(request, false));
+    // A token refused only because its holder's credentials changed (spec §4.2) still ends
+    // the sessions it opened: the client can clean up after a password change, which
+    // usually ends those sessions too (§5.6). Nothing else works with that token.
+    if (auto principal = EndingPrincipal(request, error)) {
+      try {
+        session = state_.sessions.Find(session_id, *principal);
+      } catch (const Error& ended) {
+        if (ended.code() != ErrorCode::kSessionEnded) throw;
+        state_.sessions.ForgetEnded(session_id, *principal);
+      }
+    } else {
+      // A session the engine ended (spec §5.6): its client is done with it, and there is
+      // nothing left to free (or its teardown, under way, frees it).
+      if (error.code() != ErrorCode::kSessionEnded) throw;
+      state_.sessions.ForgetEnded(session_id, Authenticate(request, false));
+    }
   }
   if (!session) co_return NoContent();
   state_.sessions.Remove(session_id);
@@ -1267,7 +1335,12 @@ json::object Api::StatementDocument(Session& session, Statement& statement) cons
   if (statement.state() == StatementState::kRunning) {
     progress = session.Progress();
   }
-  return statement.Document(progress);
+  json::object document = statement.Document(progress);
+  // The engine's own fields (spec §6.2, "Engine details"), never over the document's.
+  for (auto& [name, value] : session.engine().StatementDetails(statement.id())) {
+    if (!document.contains(name)) document[name] = std::move(value);
+  }
+  return document;
 }
 
 void Api::Cancel(const std::shared_ptr<Session>& session, const std::shared_ptr<Statement>& statement,
@@ -1325,6 +1398,15 @@ void Api::Run(std::shared_ptr<Session> session, std::shared_ptr<Statement> state
       };
       if (outcome.rows) {
         statement->SetRows(outcome.rows->schema(), outcome.finish_if_abandoned);
+        if (!outcome.remote_partitions.empty()) {
+          // Partitions other servers hold (spec §6.2): only for a request that said it
+          // can read them; an engine that hands them out otherwise is wrong, not the client.
+          if (!statement->RemoteAllowed()) {
+            throw Error(ErrorCode::kInternalError, "the engine answered with partitions on other servers, which the request did not allow");
+          }
+          statement->SetRemotePartitions(std::move(outcome.remote_partitions));
+        }
+        if (outcome.on_release) statement->SetOnRelease(std::move(outcome.on_release));
         Clock::duration producing{}, handing_over{};
         int64_t produced = 0, produced_bytes = 0;
         struct Report {
@@ -1399,11 +1481,16 @@ void Api::Run(std::shared_ptr<Session> session, std::shared_ptr<Statement> state
 void Api::ScheduleTimeout(std::shared_ptr<Session> session, std::shared_ptr<Statement> statement,
                           std::chrono::milliseconds timeout) {
   auto timer = std::make_shared<net::steady_timer>(state_.io, timeout);
-  timer->async_wait([this, timer, session, statement](boost::system::error_code ec) {
-    if (!ec) {
-      Cancel(session, statement, CancelReason::kTimeout);
-    }
+  // The wait holds neither the session nor the statement: one that has ended cancels it
+  // (SetTimeoutTimer), and one deleted or forgotten meanwhile has nothing left to cancel.
+  timer->async_wait([this, timer, weak_session = std::weak_ptr<Session>(session),
+                     weak_statement = std::weak_ptr<Statement>(statement)](boost::system::error_code ec) {
+    if (ec) return;
+    auto session = weak_session.lock();
+    auto statement = weak_statement.lock();
+    if (session && statement) Cancel(session, statement, CancelReason::kTimeout);
   });
+  statement->SetTimeoutTimer(timer);
 }
 
 std::optional<IdempotencyStore::Entry> Api::ReserveIdempotencyKey(const Request& request,
@@ -1457,6 +1544,44 @@ Task<Response> Api::Launch(Request& request, std::shared_ptr<Session> session, S
     timeout = std::chrono::milliseconds(ms);
   }
 
+  // Partitions on other servers (spec §6.2): only when the client can read them and the
+  // engine can hand them out; the engine is told for the statement's run.
+  const bool remote = state_.backend->Capabilities().result_locations &&
+                      request.Header("Chargewire-Result-Locations") == "remote";
+  if (remote) {
+    work = [inner = std::move(work)](EngineSession& engine) {
+      return WithResultLocations(engine, [&] { return inner(engine); });
+    };
+  }
+  // Served under another server's ids (Chargewire-Serve-As), on a listener that takes it.
+  struct ServeAs {
+    std::string session_id;
+    std::string statement_id;
+    int64_t partition;
+  };
+  std::optional<ServeAs> serve_as;
+  if (const auto header = request.Header("Chargewire-Serve-As"); !header.empty()) {
+    if (!state_.options.serve_as_aliases) {
+      throw Error(ErrorCode::kBadRequest, "Chargewire-Serve-As is not accepted on this listener");
+    }
+    const auto first = header.find('/');
+    const auto second = first == std::string_view::npos ? first : header.find('/', first + 1);
+    const Error malformed(ErrorCode::kBadRequest,
+                          "Chargewire-Serve-As must be <session_id>/<statement_id>/<partition>, the partition 1 or more");
+    if (first == std::string_view::npos || second == std::string_view::npos || first == 0 || second == first + 1 ||
+        second + 1 == header.size()) {
+      throw malformed;
+    }
+    int64_t partition = 0;
+    try {
+      partition = ParseInt(header.substr(second + 1), "Chargewire-Serve-As");
+    } catch (const Error&) {
+      throw malformed;
+    }
+    if (partition < 1) throw malformed;
+    serve_as.emplace(ServeAs{std::string(header.substr(0, first)), std::string(header.substr(first + 1, second - first - 1)),
+                             partition});
+  }
   if (auto tag = QueryTag(request)) {
     work = [tag = std::move(tag), inner = std::move(work)](EngineSession& engine) {
       return WithQueryTag(engine, tag, [&] { return inner(engine); });
@@ -1477,6 +1602,7 @@ Task<Response> Api::Launch(Request& request, std::shared_ptr<Session> session, S
 
   Statement::Config config;
   config.retain = retain;
+  config.remote_allowed = remote;
   // Partitioned results (spec §6.10), when the client asks and the server allows.
   if (const auto header = request.Header("Chargewire-Result-Partitions"); !header.empty()) {
     const int64_t wanted = ParseInt(header, "Chargewire-Result-Partitions");
@@ -1499,6 +1625,10 @@ Task<Response> Api::Launch(Request& request, std::shared_ptr<Session> session, S
   };
   auto statement = std::make_shared<Statement>(statement_id, config);
   session->AddStatement(statement);
+  if (serve_as && state_.aliases) {
+    state_.aliases->Add(serve_as->session_id, serve_as->statement_id, serve_as->partition,
+                        {session, statement_id, session->owner().name, session->owner().authority_key});
+  }
   Run(session, statement, std::move(work));
   if (timeout) {
     ScheduleTimeout(session, statement, *timeout);
@@ -2028,8 +2158,7 @@ Task<Response> Api::Metadata(Request& request, const std::string& session_id,
 
 Task<Response> Api::GetStatement(Request& request, const std::string& session_id,
                                  const std::string& statement_id) {
-  auto session = OwnSession(request, session_id);
-  auto statement = session->FindStatement(statement_id);
+  auto [session, statement] = OwnStatement(request, session_id, statement_id, std::nullopt, nullptr);
   const Preferences prefs = ParsePrefer(request.Header("Prefer"));
   if (prefs.wait) {
     // Long-poll: hold until the state changes (spec §6.3). A finished statement's
@@ -2049,18 +2178,18 @@ Task<Response> Api::GetStatement(Request& request, const std::string& session_id
 
 Task<Response> Api::GetResult(Request& request, const std::string& session_id,
                               const std::string& statement_id) {
-  auto session = OwnSession(request, session_id);
-  auto statement = session->FindStatement(statement_id);
-  int64_t from_batch = 0;
-  if (auto it = request.query.find("from_batch"); it != request.query.end()) {
-    from_batch = ParseInt(it->second, "from_batch");
-  }
   int64_t partition = 0;
   if (auto it = request.query.find("partition"); it != request.query.end()) {
     partition = ParseInt(it->second, "partition");
     if (partition < 0) {
       throw Error(ErrorCode::kBadRequest, "partition must not be negative");
     }
+  }
+  bool aliased = false;
+  auto [session, statement] = OwnStatement(request, session_id, statement_id, partition, &aliased);
+  int64_t from_batch = 0;
+  if (auto it = request.query.find("from_batch"); it != request.query.end()) {
+    from_batch = ParseInt(it->second, "from_batch");
   }
 
   // The result is ready to read once its schema is known and, for a result that may be
@@ -2085,6 +2214,13 @@ Task<Response> Api::GetResult(Request& request, const std::string& session_id,
   }
   if (!statement->HasRows()) {
     throw Error(ErrorCode::kBadRequest, "this statement returns no rows");
+  }
+  // An alias names a whole statement held here: whatever partition index the coordinator
+  // gave it, the rows are this statement's one partition.
+  if (aliased) partition = 0;
+  if (const std::string location = statement->PartitionLocation(static_cast<std::size_t>(partition)); !location.empty()) {
+    throw Error(ErrorCode::kBadRequest, "partition " + std::to_string(partition) + " is held by " + location +
+                                            ": read it there, with this session's and statement's ids (spec §6.2)");
   }
   statement->ClaimRead(static_cast<std::size_t>(partition), from_batch);
   co_return ResultStream(session, statement, static_cast<std::size_t>(partition), from_batch,

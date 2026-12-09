@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstdint>
 #include <map>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -91,9 +92,20 @@ bool CertificateIdentitiesMatch(std::string_view a, std::string_view b);
 struct StatementOutcome {
   std::shared_ptr<arrow::RecordBatchReader> rows;  // null when the statement returns no rows
   std::optional<int64_t> rows_affected;            // for statements without rows, when known
+  // Partitions held by other servers (spec §6.2, capability result_locations): the base
+  // URL of each, partitions 1 to n; `rows` is partition 0, this server's. Only when the
+  // request allowed it (SetResultLocations(true)), never otherwise. Each other server
+  // answers the standard result path for this statement's session and statement ids and
+  // the client's token (the engine arranges that, with Chargewire-Serve-As on a server
+  // that takes it).
+  std::vector<std::string> remote_partitions;
   // The statement changes data (INSERT … RETURNING, …): when its reader goes away it runs
   // to the end with its rows discarded, rather than being cancelled (spec §6.5).
   bool finish_if_abandoned = false;
+  // Called once when the statement is let go: its result deleted or expired, its session
+  // closed, or the record forgotten. What an engine holds for the statement's sake past its
+  // run (partitions on other servers) goes then. From any thread; must not block.
+  std::function<void()> on_release;
 };
 
 // The rows of a bulk ingest, readable from several threads at once (spec §8.1). The
@@ -199,6 +211,16 @@ class EngineSession {
  public:
   virtual ~EngineSession() = default;
 
+  // Fields of the engine's own for the statement document of `statement_id` (spec §6.2,
+  // "Engine details"): a `distribution` block for a statement run across several servers,
+  // say. Added to the document where it has no field of that name; empty for none. Asked
+  // on every document, from any thread, while the statement may be running on the
+  // engine's own: it must not touch the engine's state without its own locking.
+  virtual boost::json::object StatementDetails(std::string_view statement_id) {
+    (void)statement_id;
+    return {};
+  }
+
   // Runs SQL. May block for as long as the statement runs; reading the returned rows
   // may block too. `parameters` is the request's bind parameters (spec §6.1): null for
   // none, an array for positional parameters, or an object for named ones.
@@ -297,6 +319,10 @@ class EngineSession {
   // with null right after they return. An engine that records statements (a query history,
   // an audit log) records the tag with the statement it starts; the default ignores it.
   virtual void SetQueryTag(const boost::json::object* tag) { (void)tag; }
+  // Whether the request about to run may answer with partitions held by other servers
+  // (the client sent Chargewire-Result-Locations: remote, spec §6.2); told before Execute
+  // and untold (false) after. An engine without the capability is never told true.
+  virtual void SetResultLocations(bool remote) { (void)remote; }
 
   // The id the client holds (spec §2.3) for the work about to run in this session: the
   // statement's id (q_...) right before Execute() and ExecutePrepared(), the prepared
@@ -336,6 +362,8 @@ struct BackendCapabilities {
   bool prepared_statements = false;  // EngineSession::Prepare() and ExecutePrepared() (spec §7)
   bool transactions = false;         // Commit(), Rollback() and autocommit false (spec §5.5)
   bool ingest = false;               // EngineSession::Ingest(): bulk and partitioned ingest (spec §8)
+  // Results whose partitions other servers hold (spec §6.2, StatementOutcome::remote_partitions).
+  bool result_locations = false;
   // EngineSession::SetReadOnly(): the read_only session option (spec §5.8). Only an engine
   // that enforces it sets this. Without it the SDK answers unknown_option for read_only and
   // never passes the option on, so a session is never reported read-only when it is not.
@@ -387,6 +415,15 @@ class TokenService {
   // The principal a token belongs to. Throws Error(kInvalidToken) when it is missing,
   // malformed, forged or expired.
   virtual Principal Validate(std::string_view token) = 0;
+  // The principal of a token Validate() refuses with reason credentials_changed (spec
+  // §4.2) and for nothing else: its holder may still end the sessions it opened with it
+  // (DELETE of the session, spec §5.6), and the SDK asks only for that. nullopt, the
+  // default, when the token doesn't qualify (or the service doesn't offer it): the DELETE is
+  // refused as the token is everywhere else.
+  virtual std::optional<Principal> ValidateToEndSession(std::string_view token) {
+    (void)token;
+    return std::nullopt;
+  }
   // Whether Validate() returns the Principal::certificate_thumbprint Issue() was given.
   // The SDK offers the client_certificate grant (spec §4.4) only with a service that does:
   // a token that lost its binding would work without the certificate.

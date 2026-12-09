@@ -101,6 +101,7 @@ void Statement::SetRows(std::shared_ptr<arrow::Schema> schema, bool finish_if_ab
 }
 
 std::size_t Statement::Route() const {
+  if (remote_) return 0;  // the other partitions are other servers'
   const std::size_t count = partitions_.size();
   if (count == 1) return 0;
   if (config_.any_order && !config_.retain) {
@@ -312,7 +313,26 @@ bool Statement::AbandonRead() {
   return true;
 }
 
+namespace {
+void CancelTimer(const std::weak_ptr<net::steady_timer>& weak) {
+  if (auto timer = weak.lock()) {
+    // On the timer's own executor: timers aren't safe across threads.
+    net::post(timer->get_executor(), [timer] { timer->cancel(); });
+  }
+}
+}  // namespace
+
+void Statement::SetTimeoutTimer(const std::shared_ptr<net::steady_timer>& timer) {
+  std::lock_guard lock(mutex_);
+  if (IsTerminalLocked()) {
+    CancelTimer(timer);
+    return;
+  }
+  timeout_timer_ = timer;
+}
+
 void Statement::Terminate(StatementState state, std::optional<Error> error) {
+  CancelTimer(std::exchange(timeout_timer_, {}));
   state_ = state;
   split_decided_ = true;
   error_ = std::move(error);
@@ -418,7 +438,7 @@ json::object Statement::Document(std::optional<double> progress) const {
     json::array partitions;
     for (std::size_t i = 0; i < partitions_.size(); i++) {
       const Partition& part = partitions_[i];
-      json::object partition{{"index", i}, {"location", nullptr}};
+      json::object partition{{"index", i}, {"location", part.location.empty() ? json::value(nullptr) : json::value(part.location)}};
       partition["batches"] = produced_all_ ? json::value(part.batch_count) : json::value(nullptr);
       partition["rows"] = produced_all_ ? json::value(part.row_count) : json::value(nullptr);
       partitions.push_back(std::move(partition));
@@ -430,7 +450,7 @@ json::object Statement::Document(std::optional<double> progress) const {
         {"retained", config_.retain},
     };
     if (partitions_.size() > 1) {
-      rows["partition_order"] = config_.any_order ? "any" : "interleaved";
+      rows["partition_order"] = config_.any_order || remote_ ? "any" : "interleaved";
     }
     if (expires_at_) {
       rows["expires_at"] = Rfc3339(*expires_at_);
@@ -439,6 +459,33 @@ json::object Statement::Document(std::optional<double> progress) const {
   }
   doc["result"] = std::move(result);
   return doc;
+}
+
+void Statement::SetRemotePartitions(std::vector<std::string> locations) {
+  {
+    std::lock_guard lock(mutex_);
+    if (!remote_) {
+      partitions_.resize(1 + locations.size());
+      for (std::size_t j = 0; j < locations.size(); ++j) partitions_[1 + j].location = std::move(locations[j]);
+      remote_ = true;
+      split_decided_ = true;
+      // What came before the split was known is this server's, partition 0's.
+      for (auto& batch : pending_) {
+        Partition& first = partitions_[0];
+        first.buffered_bytes += BatchBytes(*batch);
+        first.batch_count += 1;
+        first.row_count += batch->num_rows();
+        first.batches.push_back(std::move(batch));
+      }
+      pending_.clear();
+    }
+  }
+  changed_.Notify();
+}
+
+std::string Statement::PartitionLocation(std::size_t partition) const {
+  std::lock_guard lock(mutex_);
+  return partition < partitions_.size() ? partitions_[partition].location : std::string();
 }
 
 std::optional<std::size_t> Statement::PartitionCount() const {
@@ -497,7 +544,7 @@ std::pair<ReadStep, std::shared_ptr<arrow::RecordBatch>> Statement::Read(std::si
     // An expired result's batches stay for the reads that had started (ExpireIfDue); only a
     // released one is gone mid-read.
     if (state_ == StatementState::kFailed || state_ == StatementState::kCancelled || released_ ||
-        partition >= partitions_.size()) {
+        partition >= partitions_.size() || !partitions_[partition].location.empty()) {
       return {ReadStep::kFailed, nullptr};
     }
     Partition& part = partitions_[partition];
@@ -557,10 +604,36 @@ bool Statement::ExpireIfDue(WallClock::time_point now) {
 }
 
 void Statement::Release() {
-  std::lock_guard lock(mutex_);
-  DropBatches();
-  expired_ = true;
-  released_ = true;  // a read in progress ends incomplete (spec §6.6)
+  std::function<void()> on_release;
+  {
+    std::lock_guard lock(mutex_);
+    DropBatches();
+    expired_ = true;
+    released_ = true;  // a read in progress ends incomplete (spec §6.6)
+    on_release = std::move(on_release_);
+    on_release_ = nullptr;
+  }
+  if (on_release) {
+    try {
+      on_release();
+    } catch (...) {
+    }
+  }
+}
+
+void Statement::SetOnRelease(std::function<void()> on_release) {
+  bool already = false;
+  {
+    std::lock_guard lock(mutex_);
+    already = released_;
+    if (!already) on_release_ = std::move(on_release);
+  }
+  if (already && on_release) {
+    try {
+      on_release();  // released before the engine answered: let go now
+    } catch (...) {
+    }
+  }
 }
 
 bool Statement::WaitingForReader() const {
