@@ -9,11 +9,13 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
 
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/ssl.hpp>
 #include <boost/beast/core.hpp>
@@ -53,6 +55,36 @@ struct Reply {
 using ChunkSource = std::function<std::optional<std::string>()>;
 
 class Transport;
+
+// What a client's calls ask while they wait for the server (Client::SetWaitCheck): one for
+// all of a client's connections, set from any thread and asked on whichever thread waits.
+class WaitCheck {
+ public:
+  using Check = std::function<std::string(std::chrono::milliseconds)>;
+  void Set(std::chrono::milliseconds every, Check check) {
+    std::lock_guard lock(mutex_);
+    every_ = check ? every : std::chrono::milliseconds(0);
+    check_ = std::move(check);
+  }
+  std::chrono::milliseconds every() const {
+    std::lock_guard lock(mutex_);
+    return every_;
+  }
+  // Why to give up after `waited`, or nothing: wait on.
+  std::string Ask(std::chrono::milliseconds waited) const {
+    Check check;
+    {
+      std::lock_guard lock(mutex_);
+      check = check_;
+    }
+    return check ? check(waited) : std::string();
+  }
+
+ private:
+  mutable std::mutex mutex_;
+  std::chrono::milliseconds every_{0};
+  Check check_;
+};
 
 // A response whose body is read as it arrives.
 class BodyReader {
@@ -118,6 +150,13 @@ class Transport {
   Reply Exchange(http::request<http::string_body> request, const ChunkSource* chunks = nullptr,
                  std::chrono::milliseconds timeout = std::chrono::milliseconds(0));
 
+  // While a request of this connection waits for the server (for its answer to begin, or
+  // for more of it), `check` is asked every check->every() whether to wait on; an answer
+  // that says why not closes the connection and the call throws Error
+  // client_wait_abandoned with it. Not asked while connecting (the connect timeout bounds
+  // that).
+  void SetWaitCheck(std::shared_ptr<const WaitCheck> check) { wait_check_ = std::move(check); }
+
   // Closes the connection (the next request opens a new one).
   void Close();
   // Connected, with no response left to read: fit for another request, from anyone.
@@ -141,6 +180,7 @@ class Transport {
   template <class F>
   void WithStream(F&& f);
   void SetTimeout(std::chrono::milliseconds timeout);
+  void ArmWaitCheck(std::chrono::milliseconds after);
   [[noreturn]] void Fail(std::string_view what, const boost::system::error_code& ec);
 
   std::string host_;
@@ -150,6 +190,13 @@ class Transport {
   std::chrono::milliseconds resume_timeout_;
   std::function<bool(const ResumeProgress&)> on_resuming_;
   net::io_context io_;
+  // The wait check's timer (Run): armed while an operation waits, and left to run out
+  // between operations.
+  net::steady_timer wait_timer_{io_};
+  bool wait_armed_ = false;
+  bool waiting_ = false;  // an operation is in flight under the wait check
+  std::chrono::steady_clock::time_point wait_started_{};
+  std::string gave_up_;  // why the wait check ended the operation in flight
   std::unique_ptr<beast::tcp_stream> plain_;
   std::unique_ptr<beast::ssl_stream<beast::tcp_stream>> secure_;
   beast::flat_buffer buffer_;
@@ -158,6 +205,7 @@ class Transport {
   BodyReader* active_ = nullptr;
   std::chrono::steady_clock::time_point deadline_{};
   std::shared_ptr<const std::atomic<bool>> legacy_;
+  std::shared_ptr<const WaitCheck> wait_check_;
   bool Legacy() const { return legacy_ && legacy_->load(); }
 };
 

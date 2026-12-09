@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <map>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -28,6 +29,8 @@ using SteadyClock = std::chrono::steady_clock;
 
 // What the engine saw: each call with the id it had been told at the time.
 struct Seen {
+  bool details = false;  // whether StatementDetails answers
+  std::set<std::string> told;  // every id ever told (last_told is untold once a statement returned)
   std::mutex mutex;
   std::vector<std::string> calls;  // "execute q_...", "prepare p_...", "execute_prepared q_..."
   std::string last_told = "(never)";
@@ -61,11 +64,20 @@ class RecordingSession : public chargewire::EngineSession {
     id_ = std::string(id);
     std::lock_guard lock(seen_->mutex);
     seen_->last_told = id_;
+    if (!id_.empty()) seen_->told.insert(id_);
   }
   void SetStatementSubmitted(SteadyClock::time_point submitted) override {
     submitted_ = submitted;
     std::lock_guard lock(seen_->mutex);
     seen_->last_submitted = submitted;
+  }
+  // The engine's own fields for the statement document (spec §6.2): a distribution block
+  // for the statement whose id was last told, nothing for any other.
+  json::object StatementDetails(std::string_view statement_id) override {
+    std::lock_guard lock(seen_->mutex);
+    // (The id is untold once the statement returned; the ids ever told are what count.)
+    if (!seen_->details || !seen_->told.contains(std::string(statement_id))) return {};
+    return {{"distribution", json::object{{"plan", "test"}, {"nodes", 2}}}, {"state", "never: the document's own"}};
   }
   chargewire::StatementOutcome Execute(std::string_view sql, const json::value&) override {
     Time();
@@ -229,6 +241,30 @@ TEST_F(StatementIds, EachExecutionOfAPreparedStatementIsToldItsOwnSubmissionAndT
   EXPECT_LE(timing.submitted, after);
   EXPECT_LE(timing.submitted, timing.called);
   EXPECT_EQ(LastSubmittedTold(), SteadyClock::time_point{});
+}
+
+TEST_F(StatementIds, TheEnginesDetailsReachTheStatementDocument) {
+  // An engine's StatementDetails fields are added to the statement document, on the
+  // submit's answer and on a later read, without replacing a field the document has.
+  {
+    std::lock_guard lock(seen_->mutex);
+    seen_->details = true;
+  }
+  auto result = session_->Execute("SELECT 1");
+  ASSERT_TRUE(result.document.has_value());
+  const json::object& document = result.document->document;
+  ASSERT_TRUE(document.contains("distribution")) << json::serialize(document);
+  EXPECT_EQ(document.at("distribution").at("plan").as_string(), "test");
+  EXPECT_EQ(document.at("distribution").at("nodes").as_int64(), 2);
+  EXPECT_EQ(document.at("state").as_string(), "succeeded") << "the document's own field stays";
+  auto again = session_->Status(result.statement_id);
+  EXPECT_EQ(again.document.at("distribution").at("plan").as_string(), "test");
+  {
+    std::lock_guard lock(seen_->mutex);
+    seen_->details = false;
+  }
+  auto plain = session_->Execute("SELECT 2");
+  EXPECT_FALSE(plain.document->document.contains("distribution"));
 }
 
 TEST(NewId, HasThePrefixAndThirtyTwoBase32Characters) {

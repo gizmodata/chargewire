@@ -113,6 +113,9 @@ struct HttpLimits {
   // client's address. May be empty.
   std::function<void(const std::string&, const std::string&, const std::string&, const std::string&)>
       handshake_refused;
+  // A response's client may take nothing of it for this long before the connection is
+  // dropped (ServerOptions::write_timeout, which the server fills in).
+  Clock::duration write_timeout = std::chrono::seconds(60);
 };
 
 class HttpServer {

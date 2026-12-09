@@ -3,6 +3,7 @@
 #include <boost/asio/ssl.hpp>
 #include <boost/url.hpp>
 
+#include <algorithm>
 #include <cctype>
 #include <cstring>
 #include <optional>
@@ -27,19 +28,35 @@ std::string_view Request::Header(std::string_view name) const {
 namespace {
 
 // An idle keep-alive connection, or a request that stops arriving, is dropped after
-// this; so is a client that stops reading a response.
+// this. (A client that stops reading a response: ServerOptions::write_timeout.)
 constexpr auto kReadTimeout = std::chrono::seconds(60);
-constexpr auto kWriteTimeout = std::chrono::seconds(60);
 constexpr auto kHandshakeTimeout = std::chrono::seconds(30);
 
 // Writes all of `buffers`. Unlike net::async_write, which hands the stream at most 64 KB
 // per write, this passes everything on: a TlsStream then encrypts a whole gathered
 // write at once, and a plain socket takes as much as it can per writev.
+//
+// `timeout` runs from each piece the client takes, not from the start of the write: a
+// client that reads slowly keeps its response however long the whole write takes, and one
+// that takes nothing at all for that long is dropped.
+//
+// On Windows an overlapped send completes only when all of its bytes are sent, so a single
+// write of a megabyte to a slow reader outlasts the limit while the reader takes its bytes:
+// there each write hands over at most kWindowsWriteBytes.
+#ifdef _WIN32
+constexpr std::size_t kWindowsWriteBytes = 64 * 1024;
+#endif
 template <class Stream, class Buffers>
-Task<void> WriteAll(Stream& stream, const Buffers& buffers) {
+Task<void> WriteAll(Stream& stream, const Buffers& buffers, Clock::duration timeout) {
   beast::buffers_suffix<Buffers> rest(buffers);
   while (net::buffer_size(rest) > 0) {
+    beast::get_lowest_layer(stream).expires_after(timeout);
+#ifdef _WIN32
+    const std::size_t written =
+        co_await stream.async_write_some(beast::buffers_prefix(kWindowsWriteBytes, rest), net::use_awaitable);
+#else
     const std::size_t written = co_await stream.async_write_some(rest, net::use_awaitable);
+#endif
     rest.consume(written);
   }
 }
@@ -47,28 +64,27 @@ Task<void> WriteAll(Stream& stream, const Buffers& buffers) {
 template <class Stream>
 class ChunkWriter : public BodyWriter {
  public:
-  explicit ChunkWriter(Stream& stream) : stream_(stream) {}
+  ChunkWriter(Stream& stream, Clock::duration timeout) : stream_(stream), timeout_(timeout) {}
 
   Task<void> Write(std::string_view bytes) override {
     if (bytes.empty()) {
       co_return;  // an empty chunk would end the body
     }
-    beast::get_lowest_layer(stream_).expires_after(kWriteTimeout);
-    co_await WriteAll(stream_, http::make_chunk(net::buffer(bytes.data(), bytes.size())));
+    co_await WriteAll(stream_, http::make_chunk(net::buffer(bytes.data(), bytes.size())), timeout_);
   }
 
   Task<void> WriteGather(const std::vector<net::const_buffer>& pieces) override {
     if (net::buffer_size(pieces) == 0) {
       co_return;
     }
-    beast::get_lowest_layer(stream_).expires_after(kWriteTimeout);
-    co_await WriteAll(stream_, http::make_chunk(pieces));
+    co_await WriteAll(stream_, http::make_chunk(pieces), timeout_);
   }
 
   bool ClientGone() override { return PeerClosed(beast::get_lowest_layer(stream_).socket()); }
 
  private:
   Stream& stream_;
+  Clock::duration timeout_;
 };
 
 bool ParseTarget(std::string_view target, Request& request) {
@@ -102,9 +118,10 @@ struct ResponseWrite {
 };
 
 template <class Stream>
-Task<ResponseWrite> WriteResponse(Stream& stream, Response& response, unsigned version, bool keep_alive) {
+Task<ResponseWrite> WriteResponse(Stream& stream, Response& response, unsigned version, bool keep_alive,
+                                  Clock::duration write_timeout) {
   keep_alive = keep_alive && !response.close;
-  beast::get_lowest_layer(stream).expires_after(kWriteTimeout);
+  beast::get_lowest_layer(stream).expires_after(write_timeout);
   if (response.head_length) {
     http::response<http::empty_body> message{response.status, version};
     ApplyHeaders(message, response, keep_alive);
@@ -128,7 +145,7 @@ Task<ResponseWrite> WriteResponse(Stream& stream, Response& response, unsigned v
   http::response_serializer<http::empty_body> serializer{message};
   co_await http::async_write_header(stream, serializer, net::use_awaitable);
 
-  ChunkWriter<Stream> writer(stream);
+  ChunkWriter<Stream> writer(stream, write_timeout);
   bool complete = false;
   try {
     complete = co_await response.stream(writer);
@@ -138,7 +155,7 @@ Task<ResponseWrite> WriteResponse(Stream& stream, Response& response, unsigned v
   if (!complete) {
     co_return ResponseWrite{false, false, true};  // without a final chunk the body is incomplete
   }
-  beast::get_lowest_layer(stream).expires_after(kWriteTimeout);
+  beast::get_lowest_layer(stream).expires_after(write_timeout);
   co_await net::async_write(stream, http::make_chunk_last(), net::use_awaitable);
   co_return ResponseWrite{true, keep_alive};
 }
@@ -461,7 +478,7 @@ Task<void> ServeRequests(Stream& stream, const HttpLimits& limits, const Handler
     if (body_unread) {
       response.close = true;
     }
-    const auto written = co_await WriteResponse(stream, response, version, keep_alive);
+    const auto written = co_await WriteResponse(stream, response, version, keep_alive, limits.write_timeout);
     // A stream that began counts as an answer the client was there for, even when it
     // stopped reading early or the statement failed mid-stream (spec §5.7).
     if (request.completion) request.completion->response_sent = written.complete || written.started;
@@ -474,11 +491,16 @@ Task<void> ServeRequests(Stream& stream, const HttpLimits& limits, const Handler
 }  // namespace
 
 class HttpServer::Impl {
+  static HttpLimits WithWriteTimeout(HttpLimits limits, const ServerOptions& options) {
+    limits.write_timeout = std::max<Clock::duration>(options.write_timeout, std::chrono::milliseconds(1));
+    return limits;
+  }
+
  public:
   Impl(net::io_context& io, const ServerOptions& options, HttpLimits limits, Handler handler)
       : io_(io),
         options_(options),
-        limits_(std::move(limits)),
+        limits_(WithWriteTimeout(std::move(limits), options)),
         handler_(std::move(handler)),
         acceptor_(net::make_strand(io)) {
     if (options.tls) {
@@ -530,6 +552,17 @@ class HttpServer::Impl {
       // A send buffer a result stream's writes run ahead into, rather than block on the
       // reader after each few hundred KiB.
       socket.set_option(net::socket_base::send_buffer_size(4 * 1024 * 1024), ec);
+#if defined(__linux__) && defined(TCP_NOTSENT_LOWAT)
+      // (Linux) ...of which at most this much not yet sent: the socket reports room for more (and a
+      // write completes) as soon as the reader takes some, not only once a third of a
+      // multi-megabyte buffer has drained (Linux's rule without it). The write timeout runs
+      // from each completed write, so without this a reader taking 1 MiB/s behind a full
+      // 8 MiB buffer looked idle for seconds. Bytes in flight are not counted: throughput
+      // over long links keeps the whole buffer. Not on macOS: there kqueue already reports
+      // room every few KiB, and this option there held writes back until the reader stopped
+      // (WriteTimeout.AWriteThatTakesLongerThanTheLimitGoesOnWhileItsBytesAreTaken failed).
+      socket.set_option(net::detail::socket_option::integer<IPPROTO_TCP, TCP_NOTSENT_LOWAT>(256 * 1024), ec);
+#endif
       auto executor = socket.get_executor();
       net::co_spawn(executor, Serve(std::move(socket)), net::detached);
     }
@@ -546,7 +579,7 @@ class HttpServer::Impl {
       // The context of the moment (it changes when the CRL file does), held for the
       // connection's life.
       const TlsContext::Current context = tls_->Get();
-      TlsStream tls_stream(std::move(stream), context.context->native_handle());
+      TlsStream tls_stream(std::move(stream), context.context->native_handle(), limits_.write_timeout);
       // Why the handshake refused a client certificate, if it does (the verify callback).
       HandshakeRefusal refusal;
       SSL_set_ex_data(tls_stream.native_handle(), TlsContext::RefusalIndex(), &refusal);

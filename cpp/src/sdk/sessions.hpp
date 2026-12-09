@@ -3,6 +3,7 @@
 #pragma once
 
 #include <map>
+#include <tuple>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -117,10 +118,16 @@ class Session {
   // session's own error once it was ended): a request that found the session just before
   // an idle sweep (or a KILL) closed it must not go on to run in it.
   void Touch(const Client& client = {});
+  // Moves the session's last activity `gap` later (at most to now): time the server did not
+  // run (its process stopped, its host asleep) is not time its client was idle.
+  void Excuse(Clock::duration gap);
   // Keep an authenticated request active through its response (spec §5.7).
   // Only a response that was sent, or a streamed one that began, starts a new idle window.
   void StartRequest(const Client& client = {});
   void FinishRequest(bool sent);
+  // Whether a request on the session is being answered (started, its response not yet
+  // sent), not counting requests waiting for the engine strand.
+  bool Answering() const;
   // A request queued for the session's engine strand, behind a statement that is running,
   // is not activity until its turn comes: a client that went away while it waited must not
   // keep the session (and a write's transaction) for as long as that statement runs.
@@ -199,6 +206,41 @@ class Session {
   bool IdleInTransactionLocked(Clock::time_point cutoff) const;  // mutex_ held
   void Teardown(CancelReason reason);              // after closed_ and torn_down_ were set
   void ThrowIfClosedLocked() const;                // mutex_ held
+};
+
+// Statements served under another server's ids (spec §6.2, capability result_locations;
+// Chargewire-Serve-As): a partition a client reads here with the coordinator's session
+// and statement ids is one of this server's statements, for the same principal. Shared by
+// every listener of a process (the coordinator registers over one, the client reads over
+// another).
+class AliasRegistry {
+ public:
+  struct Target {
+    std::weak_ptr<Session> session;  // the statement's own session; gone: the alias is dead
+    std::string statement_id;
+    std::string principal;      // Principal::name the alias is for
+    std::string authority_key;  // and its Principal::authority_key: the same identity, as a session's own (SameIdentity)
+  };
+  // Partition `partition` (1 or more: 0 is the coordinator's own) of the coordinator's
+  // statement `session_id`/`statement_id` is `target`.
+  void Add(const std::string& session_id, const std::string& statement_id, int64_t partition, Target target);
+  // The statement serving partition `partition` of `session_id`/`statement_id` for
+  // `principal` (the same name and authority key the alias was made for: a token of the
+  // same user with other claims, a narrower scope say, is someone else here, as for a
+  // session), if it is an alias whose session still lives; null otherwise. Without a
+  // partition, the lowest one served here (a document read under the coordinator's ids).
+  std::optional<std::pair<std::shared_ptr<Session>, std::string>> Resolve(const std::string& session_id,
+                                                                         const std::string& statement_id,
+                                                                         std::optional<int64_t> partition,
+                                                                         const Principal& principal);
+  std::size_t size() const;
+
+ private:
+  using Key = std::tuple<std::string, std::string, int64_t>;
+  static constexpr std::size_t kMost = 100000;  // the oldest go when more are added
+  mutable std::mutex mutex_;
+  std::map<Key, Target> aliases_;
+  std::deque<Key> order_;
 };
 
 class SessionRegistry {

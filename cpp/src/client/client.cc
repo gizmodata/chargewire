@@ -338,12 +338,14 @@ class ClientCore {
       }
     }
     connections_opened.fetch_add(1, std::memory_order_relaxed);
-    return std::make_unique<Transport>(options.host, options.port, tls,
-                                       connect_timeout.count() > 0 ? connect_timeout : options.connect_timeout,
-                                       legacy,
-                                       resume ? std::chrono::milliseconds(options.resume_timeout)
-                                              : std::chrono::milliseconds(0),
-                                       resume ? options.on_resuming : nullptr);
+    auto transport = std::make_unique<Transport>(options.host, options.port, tls,
+                                                 connect_timeout.count() > 0 ? connect_timeout : options.connect_timeout,
+                                                 legacy,
+                                                 resume ? std::chrono::milliseconds(options.resume_timeout)
+                                                        : std::chrono::milliseconds(0),
+                                                 resume ? options.on_resuming : nullptr);
+    transport->SetWaitCheck(wait_check);
+    return transport;
   }
   // Gives a connection back for the next session or stream; one that is not idle (a
   // response left unread, or closed) is let go.
@@ -361,15 +363,20 @@ class ClientCore {
   mutable std::mutex pool_mutex;
   mutable std::vector<Pooled> pool;
   mutable std::atomic<uint64_t> connections_opened{0};
+  // What every connection of this client asks while it waits (Client::SetWaitCheck).
+  std::shared_ptr<detail::WaitCheck> wait_check = std::make_shared<detail::WaitCheck>();
 
   // A server released before the protocol's rename has no discovery document at the
   // current root, only at its old one; the client then speaks the old spelling to it
   // (legacy_dialect.hpp). Asked once, before the first request that names a path; a
-  // failure to ask is thrown, and the next request asks again.
+  // failure to ask is thrown, and the next request asks again. Waited for like any request
+  // of this client (its wait check): a server that takes the connection and says nothing
+  // is given up here too.
   void ResolveDialect() {
     if (!may_fall_back) return;
     std::call_once(dialect_once, [this] {
       Transport probe(options.host, options.port, tls, options.connect_timeout);
+      probe.SetWaitCheck(wait_check);
       Reply current = probe.Exchange(Request(http::verb::get, options.base_path, false));
       auto object = current.status == 200 ? ParseObject(current.body) : std::nullopt;
       if (object && String(*object, "protocol") == "chargewire") {
@@ -798,7 +805,8 @@ class SessionCore : public std::enable_shared_from_this<SessionCore> {
                        const std::function<void(const StatementDocument&)>& progress = {});
   // A reader of every partition of a split result at once (spec §6.10). `first`, when
   // set, is partition 0's response; otherwise partition 0 is requested too.
-  std::shared_ptr<ResultReader> MakePartitioned(const std::string& statement_id, uint64_t serial, int partitions,
+  std::shared_ptr<ResultReader> MakePartitioned(const std::string& statement_id, uint64_t serial,
+                                                const std::vector<Partition>& partitions,
                                                 bool any_order, std::unique_ptr<BodyReader> first,
                                                 const std::string& ipc_compression);
 
@@ -866,9 +874,13 @@ class StreamResultReader : public ResultReader {
 
   [[noreturn]] void Fail(const arrow::Status& status) {
     const std::string fallback = input_->error() ? input_->error()->what() : status.message();
+    // A stream the wait check gave up: the server is not asked why it ended (it did not
+    // end it, and may not be there to ask).
+    std::optional<Error> gave_up;
+    if (input_->error() && input_->error()->code() == "client_wait_abandoned") gave_up = *input_->error();
     body_.reset();
     finished_ = true;
-    Error error = core_->ErrorOf(statement_id_, fallback);
+    Error error = gave_up ? *gave_up : core_->ErrorOf(statement_id_, fallback);
     core_->EndRun(serial_);
     throw error;
   }
@@ -1049,6 +1061,12 @@ class PartitionedResultReader : public ResultReader {
         queues_[i].push_back(std::move(batch));
         ready_.notify_all();
       }
+    } catch (const Error& e) {
+      if (e.code() == "client_wait_abandoned") {
+        std::lock_guard lock(mutex_);
+        if (!gave_up_) gave_up_ = e;
+      }
+      RecordFailure(e.what());
     } catch (const std::exception& e) {
       RecordFailure(e.what());
     }
@@ -1088,11 +1106,15 @@ class PartitionedResultReader : public ResultReader {
   [[noreturn]] void Fail() {
     finished_ = true;
     std::string fallback;
+    std::optional<Error> gave_up;
     {
       std::lock_guard lock(mutex_);
       fallback = failure_.value_or("failed");
+      gave_up = gave_up_;
     }
-    Error error = core_->ErrorOf(statement_id_, fallback);  // every pump has stopped: the session's connection is free
+    // Every pump has stopped: the session's connection is free. A stream the wait check
+    // gave up is not asked about (the server may not be there to ask).
+    Error error = gave_up ? *gave_up : core_->ErrorOf(statement_id_, fallback);
     core_->EndRun(serial_);
     throw error;
   }
@@ -1111,6 +1133,7 @@ class PartitionedResultReader : public ResultReader {
   std::vector<std::deque<std::shared_ptr<arrow::RecordBatch>>> queues_;
   std::vector<bool> ended_;
   std::optional<std::string> failure_;
+  std::optional<Error> gave_up_;  // the first pump's Error when the wait check ended its stream
   std::size_t next_ = 0;
   std::vector<std::thread> pumps_;
   bool finished_ = false;
@@ -1192,7 +1215,10 @@ class ProgressWatch {
                 if (auto object = ParseObject(reply.body)) {
                   auto doc = SessionCore::ParseStatement(*object);
                   ReportProgress(report, doc);
-                  if (doc.Terminal()) return;
+                  const auto* distribution = doc.document.if_contains("distribution");
+                  const bool remote = distribution && distribution->is_object() &&
+                      distribution->as_object().if_contains("plan") && distribution->as_object().at("plan") == "pass_through";
+                  if (doc.Terminal() && !remote) return;
                 }
               }
             } catch (...) {}  // telemetry cannot break a result stream
@@ -1252,8 +1278,8 @@ ExecuteResult SessionCore::Finish(StatementDocument doc, uint64_t serial, const 
       ExecuteResult result;
       result.statement_id = doc.statement_id;
       if (doc.partitions.size() > 1 && (doc.partition_order == "interleaved" || doc.partition_order == "any")) {
-        result.reader = MakePartitioned(doc.statement_id, serial, static_cast<int>(doc.partitions.size()),
-                                        doc.partition_order == "any", nullptr, ipc_compression);
+        result.reader = MakePartitioned(doc.statement_id, serial, doc.partitions, doc.partition_order == "any", nullptr,
+                                        ipc_compression);
       } else {
         result.reader = Fetch(doc.statement_id, 0, 0, serial, ipc_compression);
       }
@@ -1285,6 +1311,8 @@ ExecuteResult SessionCore::Execute(const std::string& target, const json::value*
   if (options.retain_result) request.set("Chargewire-Retain-Result", *options.retain_result ? "true" : "false");
   if (!options.query_tag.empty()) request.set("Chargewire-Query-Tag", options.query_tag);
   if (!options.ipc_compression.empty()) request.set("Chargewire-IPC-Compression", options.ipc_compression);
+  if (options.follow_locations) request.set("Chargewire-Result-Locations", "remote");
+  if (!options.serve_as.empty()) request.set("Chargewire-Serve-As", options.serve_as);
   if (options.result_partitions > 1 && client->OffersPartitions()) {
     request.set("Chargewire-Result-Partitions", std::to_string(std::min(options.result_partitions, 256)));
     if (options.any_order) request.set("Chargewire-Result-Order", "any");
@@ -1322,9 +1350,24 @@ ExecuteResult SessionCore::Execute(const std::string& target, const json::value*
       }
       if (partitions > 1 && partitions <= 256) {
         // A split result (spec §6.10): this body is partition 0; the rest are read at once.
+        // With locations asked for, the document says where each of the rest is (§6.2).
         const bool any = reply->Header("Chargewire-Result-Order") != "interleaved";
-        result.reader = MakePartitioned(statement_id, serial, partitions, any, std::move(reply),
-                                        options.ipc_compression);
+        std::vector<Partition> parts;
+        if (options.follow_locations) {
+          // Over a connection of its own: this one is carrying partition 0.
+          BorrowedTransport borrowed(*client);
+          Reply document = borrowed->Exchange(client->Request(http::verb::get, Path("/statements/" + statement_id), true),
+                                              nullptr, kNoTimeout);
+          if (document.status != 200) throw ProblemOf(document);
+          auto object = ParseObject(document.body);
+          if (!object) throw Error(document.status, "client_protocol_error", "the statement document is not JSON");
+          parts = ParseStatement(*object).partitions;
+        }
+        if (static_cast<int>(parts.size()) != partitions) {
+          parts.clear();
+          for (int i = 0; i < partitions; i++) parts.push_back(Partition{.index = i});
+        }
+        result.reader = MakePartitioned(statement_id, serial, parts, any, std::move(reply), options.ipc_compression);
       } else {
         result.reader = std::make_shared<StreamResultReader>(shared_from_this(), std::move(reply), statement_id, serial);
       }
@@ -1353,8 +1396,47 @@ ExecuteResult SessionCore::Execute(const std::string& target, const json::value*
   throw ProblemOf(status, text, content_type);
 }
 
+// A partition's location (spec §6.2): https://host:port/base, as a transport and a path.
+struct Location {
+  std::string host;
+  uint16_t port = 0;
+  bool tls = false;
+  std::string base;  // "/chargewire" or what the server said
+};
+Location ParseLocation(const std::string& url) {
+  Location out;
+  std::string rest;
+  if (url.starts_with("https://")) {
+    out.tls = true;
+    rest = url.substr(8);
+  } else if (url.starts_with("http://")) {
+    rest = url.substr(7);
+  } else {
+    throw Error(0, "client_protocol_error", "a partition's location is not an http(s) URL: " + url);
+  }
+  const auto slash = rest.find('/');
+  const std::string authority = slash == std::string::npos ? rest : rest.substr(0, slash);
+  out.base = slash == std::string::npos ? "/chargewire" : rest.substr(slash);
+  while (out.base.size() > 1 && out.base.back() == '/') out.base.pop_back();
+  // host[:port], or [v6]:port
+  std::string port;
+  if (!authority.empty() && authority.front() == '[') {
+    const auto close = authority.find(']');
+    if (close == std::string::npos) throw Error(0, "client_protocol_error", "a partition's location has a bad host: " + url);
+    out.host = authority.substr(1, close - 1);
+    if (close + 1 < authority.size() && authority[close + 1] == ':') port = authority.substr(close + 2);
+  } else {
+    const auto colon = authority.rfind(':');
+    out.host = colon == std::string::npos ? authority : authority.substr(0, colon);
+    if (colon != std::string::npos) port = authority.substr(colon + 1);
+  }
+  if (out.host.empty()) throw Error(0, "client_protocol_error", "a partition's location has no host: " + url);
+  out.port = port.empty() ? (out.tls ? 443 : 80) : static_cast<uint16_t>(std::stoi(port));
+  return out;
+}
+
 std::shared_ptr<ResultReader> SessionCore::MakePartitioned(const std::string& statement_id, uint64_t serial,
-                                                           int partitions, bool any_order,
+                                                           const std::vector<Partition>& partitions, bool any_order,
                                                            std::unique_ptr<BodyReader> first,
                                                            const std::string& ipc_compression) {
   auto open = [&](int index, Transport& on) {
@@ -1370,11 +1452,39 @@ std::shared_ptr<ResultReader> SessionCore::MakePartitioned(const std::string& st
     }
     return reply;
   };
+  // A partition another server holds (spec §6.2): read there, with this session's and
+  // statement's ids and the same token, over a connection of its own to that server.
+  auto open_remote = [&](int index, const std::string& location) {
+    const Location at = ParseLocation(location);
+    auto own = std::make_unique<Transport>(at.host, at.port, at.tls ? client->tls : nullptr, client->options.connect_timeout);
+    own->SetWaitCheck(client->wait_check);
+    http::request<http::string_body> request(
+        http::verb::get, at.base + "/v1/sessions/" + id + "/statements/" + statement_id + "/result?partition=" + std::to_string(index), 11);
+    const bool v6 = at.host.find(':') != std::string::npos;
+    request.set(http::field::host, (v6 ? "[" + at.host + "]" : at.host) + ":" + std::to_string(at.port));
+    request.set(http::field::user_agent, client->options.user_agent.empty() ? DefaultUserAgent() : client->options.user_agent);
+    request.set(http::field::accept, kArrowStream);
+    const std::string bearer = client->Token();
+    if (!bearer.empty()) request.set(http::field::authorization, "Bearer " + bearer);
+    if (!ipc_compression.empty()) request.set("Chargewire-IPC-Compression", ipc_compression);
+    auto reply = own->Open(std::move(request));
+    if (reply->status() != 200 || reply->ContentType() != kArrowStream) {
+      const int status = reply->status();
+      const std::string content_type = reply->ContentType();
+      throw ProblemOf(status, reply->ReadAll(), content_type);
+    }
+    return std::make_pair(std::move(own), std::move(reply));
+  };
   std::vector<std::unique_ptr<PartStream>> parts;
   parts.push_back(std::make_unique<PartStream>(client, nullptr, first ? std::move(first) : open(0, *transport)));
-  for (int i = 1; i < partitions; i++) {
+  for (std::size_t i = 1; i < partitions.size(); i++) {
+    if (!partitions[i].location.empty()) {
+      auto [own, reply] = open_remote(static_cast<int>(i), partitions[i].location);
+      parts.push_back(std::make_unique<PartStream>(nullptr, std::move(own), std::move(reply)));  // its connection is its own
+      continue;
+    }
     auto own = client->NewTransport();
-    auto reply = open(i, *own);
+    auto reply = open(static_cast<int>(i), *own);
     parts.push_back(std::make_unique<PartStream>(client, std::move(own), std::move(reply)));
   }
   // Closing early cancels the statement, which ends every partition's stream.
@@ -1564,6 +1674,8 @@ StatementDocument Session::Submit(const std::string& sql, int wait_s, const Stat
   if (options.timeout_ms) request.set("Chargewire-Statement-Timeout", std::to_string(*options.timeout_ms));
   if (options.retain_result) request.set("Chargewire-Retain-Result", *options.retain_result ? "true" : "false");
   if (!options.query_tag.empty()) request.set("Chargewire-Query-Tag", options.query_tag);
+  if (options.follow_locations) request.set("Chargewire-Result-Locations", "remote");
+  if (!options.serve_as.empty()) request.set("Chargewire-Serve-As", options.serve_as);
   if (options.result_partitions > 1 && core_->client->OffersPartitions()) {
     request.set("Chargewire-Result-Partitions", std::to_string(std::min(options.result_partitions, 256)));
     if (options.any_order) request.set("Chargewire-Result-Order", "any");
@@ -1858,6 +1970,14 @@ void Session::Close() {
   }
 }
 
+void Session::Abandon() {
+  if (core_->closed) return;
+  core_->closed = true;
+  // Closed, not handed back to the client: what the server may still send on it belongs to
+  // no later request.
+  if (core_->transport) core_->transport->Close();
+}
+
 // ---- Client ----
 
 Client::Client(ConnectOptions options) : core_(std::make_shared<ClientCore>(std::move(options))) {}
@@ -2029,6 +2149,10 @@ std::string Client::access_token() { return core_->Token(); }
 
 std::string Client::current_access_token() const { return core_->CurrentToken(); }
 
+void Client::SetWaitCheck(std::chrono::milliseconds every, std::function<std::string(std::chrono::milliseconds)> check) {
+  core_->wait_check->Set(every, std::move(check));
+}
+
 uint64_t Client::connections_opened() const { return core_->connections_opened.load(std::memory_order_relaxed); }
 
 std::unique_ptr<Session> Client::CreateSession(const json::object& options) {
@@ -2040,6 +2164,21 @@ std::unique_ptr<Session> Client::CreateSession(const json::object& options) {
     core->Create(options);
   }
   return std::make_unique<Session>(std::move(core));
+}
+
+void Client::EndSession(const std::string& session_id) {
+  if (session_id.empty()) throw Error(0, "client_invalid_argument", "a session id is needed to end a session");
+  BorrowedTransport transport(*core_);
+  Reply reply = transport->Exchange(
+      core_->Request(http::verb::delete_, core_->V1("/sessions/" + detail::UrlEncode(session_id)), true, /*renew=*/false),
+      nullptr, kCloseLimit);
+  if (reply.status == 404) {
+    // Gone already (it idled out, or the server started again): ended, which is what was asked.
+    const Error problem = ProblemOf(reply);
+    if (problem.code() == "session_not_found") return;
+    throw problem;
+  }
+  if (reply.status != 204 && reply.status != 200) throw ProblemOf(reply);
 }
 
 // ---- GetJson, PostForm ----

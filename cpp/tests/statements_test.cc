@@ -9,6 +9,10 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
+
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/steady_timer.hpp>
 
 #include <arrow/api.h>
 #include <boost/json.hpp>
@@ -200,3 +204,49 @@ TEST(UpdateResult, DoesNotReviveAStatementThatHasEnded) {
 }
 
 }  // namespace
+
+// A statement's timeout (Chargewire-Statement-Timeout, a session's statement_timeout) is a
+// timer whose wait held the session and the statement until it fired: a statement that had
+// one stayed in memory for the whole timeout after it ended, even once deleted (200 short
+// statements under a 300 s timeout, each read and deleted, were all still there). The
+// timer is cancelled when the statement ends.
+TEST(StatementTimeout, TheTimerIsCancelledWhenTheStatementEnds) {
+  boost::asio::io_context io;
+  auto statement = std::make_shared<Statement>("q_t", Statement::Config{});
+  ASSERT_TRUE(statement->BeginRunning());
+  auto timer = std::make_shared<boost::asio::steady_timer>(io, std::chrono::hours(1));
+  std::optional<boost::system::error_code> outcome;
+  timer->async_wait([&outcome](boost::system::error_code ec) { outcome = ec; });
+  statement->SetTimeoutTimer(timer);
+  statement->FinishUpdate(0);
+  io.run_for(std::chrono::seconds(5));
+  ASSERT_TRUE(outcome.has_value()) << "the timer still waits after the statement ended";
+  EXPECT_EQ(*outcome, boost::asio::error::operation_aborted);
+}
+
+TEST(StatementTimeout, ATimerSetOnAStatementThatHasEndedIsCancelledAtOnce) {
+  boost::asio::io_context io;
+  auto statement = std::make_shared<Statement>("q_t2", Statement::Config{});
+  ASSERT_TRUE(statement->BeginRunning());
+  statement->FinishUpdate(0);
+  auto timer = std::make_shared<boost::asio::steady_timer>(io, std::chrono::hours(1));
+  std::optional<boost::system::error_code> outcome;
+  timer->async_wait([&outcome](boost::system::error_code ec) { outcome = ec; });
+  statement->SetTimeoutTimer(timer);
+  io.run_for(std::chrono::seconds(5));
+  ASSERT_TRUE(outcome.has_value());
+  EXPECT_EQ(*outcome, boost::asio::error::operation_aborted);
+}
+
+TEST(StatementTimeout, AStatementStillRunningKeepsItsTimer) {
+  boost::asio::io_context io;
+  auto statement = std::make_shared<Statement>("q_t3", Statement::Config{});
+  ASSERT_TRUE(statement->BeginRunning());
+  auto timer = std::make_shared<boost::asio::steady_timer>(io, std::chrono::milliseconds(200));
+  std::optional<boost::system::error_code> outcome;
+  timer->async_wait([&outcome](boost::system::error_code ec) { outcome = ec; });
+  statement->SetTimeoutTimer(timer);
+  io.run_for(std::chrono::seconds(5));
+  ASSERT_TRUE(outcome.has_value());
+  EXPECT_FALSE(*outcome) << "a running statement's timeout must still fire";
+}

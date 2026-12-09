@@ -1,6 +1,6 @@
 ---
 title: Specification
-description: "The Chargewire protocol, version 1 (specification 2.6.2): SQL over HTTP with Arrow IPC streams."
+description: "The Chargewire protocol, version 1 (specification 2.7.0): SQL over HTTP with Arrow IPC streams."
 editUrl: https://github.com/gizmodata/chargewire/edit/main/spec/chargewire.md
 tableOfContents:
   maxHeadingLevel: 3
@@ -12,7 +12,7 @@ tableOfContents:
 This page is [`spec/chargewire.md`](https://github.com/gizmodata/chargewire/blob/main/spec/chargewire.md), rendered as it is. Its endpoints are also described for tools in the [OpenAPI document](/reference/openapi/).
 :::
 
-**Status:** 2.6.2 (2026-11-22), the specification's version, which is Chargewire's release version. Protocol version 1 is stable: from here on it changes only by
+**Status:** 2.7.0 (2026-12-09), the specification's version, which is Chargewire's release version. Protocol version 1 is stable: from here on it changes only by
 addition ([§12](#12-versioning)).
 
 Chargewire is an open protocol for running SQL against a database server over plain
@@ -721,6 +721,13 @@ has signed in again (or holds another token of the same principal) and uses the 
 session; a `killed` session's token still stands, so its next request gets
 `session_ended` directly. Either way the client learns the reason from the first refusal.
 
+A server MAY accept a token it refuses only with `credentials_changed` for one request: the
+`DELETE` of a session that token's principal opened ([§5.4](#54-delete-chargewirev1sessionssession_id)), so a client can still close what
+it held after a password change; it answers `204` (or `404` with `session_not_found` for a
+session that isn't the principal's or isn't there) and accepts nothing else with that token.
+A client SHOULD close a session it gave up on this way rather than leave it to the idle
+timeout, and treat `invalid_token` on that `DELETE` as the session being out of its reach.
+
 The session is gone either way, and only the client can decide to start a new one. After
 `session_ended` with `credentials_changed`, `principal_dropped`, `token_revoked` or
 `token_expired`, the client MUST get a new access token before it creates a new session
@@ -1076,6 +1083,23 @@ with the coordinator's session and statement ids and the same access token, conc
 with the others ([§6.10](#610-partitioned-results)). The partitions' locations are in the statement document: on the
 streamed path ([§6.1](#61-submit-post-chargewirev1sessionssession_idstatements)), whose response is partition 0 from this server, a client that sent
 the header reads the document ([§6.3](#63-status-get-chargewirev1sessionssession_idstatementsstatement_id)) for the locations of partitions 1 to `k - 1`.
+
+**Serving a partition for another server** (capability `result_locations`). How a server
+comes to hold a partition under another server's ids is the servers' own business
+(`docs/distributed.md`); this SDK's way is the request header `Chargewire-Serve-As:
+<session_id>/<statement_id>/<partition>` (the partition 1 or more; 0 is the asking
+server's own) on the statement whose result the partition is,
+accepted only on a listener configured for it (a cluster's node-to-node port, never a
+public one), which the server then serves at the standard result path under those ids to
+the same principal. A client never sends it.
+
+**Engine details.** An engine MAY add a `distribution` object to the statement document
+of a statement it runs across several servers: where the statement's parts ran and how
+they stand, in the engine's own shape (a server documents it). It is present from the
+moment the engine decided to distribute, updated as the parts progress, and absent for a
+statement that ran on one server. It is read like the rest of the document: by the
+statement's own principal, or whoever may see the statement ([§9](#9-security)). Clients that don't know
+it ignore it ([§12](#12-versioning)).
 
 ### 6.3 Status: `GET /chargewire/v1/sessions/{session_id}/statements/{statement_id}`
 

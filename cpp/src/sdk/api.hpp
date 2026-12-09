@@ -44,6 +44,7 @@ struct ServerState {
   std::shared_ptr<TokenService> tokens;
   std::shared_ptr<TokenStore> in_memory_tokens;  // when the server brought no TokenService
   SessionRegistry sessions;
+  std::shared_ptr<AliasRegistry> aliases;  // statements served under another server's ids (options.aliases, or this server's own)
   IdempotencyStore idempotency;
   RetainedQuota quota;
   std::atomic<bool> draining = false;
@@ -77,6 +78,10 @@ class Api {
   Task<Response> GetSession(Request& request, const std::string& session_id);
   Task<Response> UpdateSession(Request& request, const std::string& session_id);
   Task<Response> DeleteSession(Request& request, const std::string& session_id);
+  // For a DELETE of a session refused with `refusal`: the principal of a token refused only
+  // with reason credentials_changed that may still end its own sessions
+  // (TokenService::ValidateToEndSession), else nullopt.
+  std::optional<Principal> EndingPrincipal(const Request& request, const Error& refusal) const;
   Task<Response> EndTransaction(Request& request, const std::string& session_id, bool commit);
 
   using StatementWork = std::function<StatementOutcome(EngineSession&)>;
@@ -138,6 +143,15 @@ class Api {
   // Whether the client_certificate grant is offered (spec §4.4).
   bool OffersCertificateSignIn() const;
   std::shared_ptr<Session> OwnSession(Request& request, const std::string& session_id);
+  // The caller's own statement, or, under result_locations, another server's statement
+  // served here under that server's ids for the same principal (`aliased` says which):
+  // the one serving `partition` of it, or any of them without a partition.
+  std::pair<std::shared_ptr<Session>, std::shared_ptr<Statement>> OwnStatement(Request& request,
+                                                                               const std::string& session_id,
+                                                                               const std::string& statement_id,
+                                                                               std::optional<int64_t> partition,
+                                                                               bool* aliased);
+  static void TrackRequest(Request& request, const std::shared_ptr<Session>& session);
   static Session::Client ClientOf(const Request& request);
   void RejectIfDraining() const;
   void RefuseInReadOnlySession(const Session& session, std::string_view what) const;

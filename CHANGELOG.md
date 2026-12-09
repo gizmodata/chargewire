@@ -7,6 +7,71 @@ spec's version is the repository's version.
 
 ## [Unreleased]
 
+## [2.7.0] - 2026-12-09
+
+### Fixed
+
+- A server serving TLS no longer keeps a small piece of memory (an OpenSSL BIO, a few hundred
+  bytes) for every connection after the connection closes (C++ SDK): the stream took one
+  reference more than OpenSSL releases. Found by LeakSanitizer.
+- A statement with a timeout (`Chargewire-Statement-Timeout`, or a session's
+  `statement_timeout`) no longer stays in memory until its timeout runs out after it has
+  ended (C++ SDK): the timeout's timer held the statement and its session even once the
+  statement was deleted. It is cancelled when the statement ends.
+- A server whose process was stopped, or whose host slept, for longer than
+  `session_idle_timeout` no longer ends every session as idle when it resumes (C++ SDK):
+  the idle sweep leaves the time it did not run out of each session's idle time.
+- The TLS files' reload (C++ SDK) also notices when a file's path leads to another file
+  through its symlinks: a Kubernetes Secret volume's update, which swaps a `..data` symlink
+  to new files, was missed when the new files had the old ones' size and modification time.
+- Refresh the TLS write timeout when each ciphertext send starts. A large response
+  can stream for longer than a minute while writes continue to make progress.
+- Count the write timeout of a response from the last bytes the client took, on a
+  plaintext listener too: a slow reader that keeps reading is not dropped, however long one
+  write takes.
+- On Windows, that held only for writes of up to a send buffer: an overlapped send of a
+  megabyte completes when its last byte is sent, so a slow reader was dropped mid-write
+  while it took bytes. The server now writes at most 64 KiB at a time there.
+
+### Added
+
+- The C++ client's TLS options take a CRL file (`crl_file`: the newest CRL of each issuer,
+  checked for the whole chain) and a check of the server's certificate
+  (`check_server_certificate`, given its URI names and common name), with a callback when a
+  server's certificate is refused; a refused handshake fails with `server_certificate_refused`
+  and the reason.
+- `TokenService::ValidateToEndSession` (C++ SDK): a token refused only because its holder's
+  credentials changed (reason `credentials_changed`) may still end the sessions it opened
+  (`DELETE /sessions/{id}`), when the token service says so; nothing else works with it. A
+  client can then clean up after a password change instead of leaving its sessions until
+  they idle out. The default answers no, as before (spec §5.6).
+- `Server::EndSession(id, why, once_answered)` (C++ SDK): with `once_answered`, the session
+  is torn down only once no request on it is still being answered (up to 30 s), so a
+  statement whose own effect ends its session (a user changing their password) still
+  answers in full.
+- `ServerOptions::write_timeout` (C++ SDK; 60 s as before): how long a client may take
+  none of a response before the server drops it.
+- `Session::Abandon` (C++ client): lets go of a session without ending it on the server.
+  Nothing is sent, the session's connection is closed, and later calls fail as after
+  `Close`. For a caller whose wait check has just said the server is not answering, where
+  `Close` would ask it once more and wait up to 3 s; the server ends the session itself
+  when it has idled out.
+- `Client::EndSession` (C++ client): ends a session by its id, for one that no `Session`
+  holds any more (one let go of with `Session::Abandon`, ended when the server answers
+  again). Sent as a close is: with the token the client has, and given up after 3 s. A
+  session the server no longer has counts as ended.
+- `Client::SetWaitCheck` (C++ client): a function the client asks, every so often while
+  one of its calls waits for the server, whether to wait on (from the client's first
+  request on, the discovery document it reads before any other). An answer that says why not
+  closes the connection and ends the call with `client_wait_abandoned`. For callers that
+  know more than the socket does: that the server no longer answers elsewhere, or that
+  nobody wants the answer any more.
+- Distributed statements: a statement document may carry engine-provided distribution
+  details (`distribution`), a result may be served as partitions held elsewhere
+  (`result_locations`, `Chargewire-Serve-As`, `follow_locations`), and a server is told when
+  a statement is released so it can clean up remote state.
+- Progress observation stays active while pass-through result partitions are being read.
+
 ## [2.6.2] - 2026-11-22
 
 ### Fixed

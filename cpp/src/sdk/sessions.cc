@@ -357,6 +357,11 @@ void Session::Touch(const Client& client) {
   TouchLocked(client);
 }
 
+void Session::Excuse(Clock::duration gap) {
+  std::lock_guard lock(mutex_);
+  last_activity_ = std::min(last_activity_ + gap, Clock::now());
+}
+
 void Session::StartRequest(const Client& client) {
   std::lock_guard lock(mutex_);
   TouchLocked(client);
@@ -367,6 +372,11 @@ void Session::FinishRequest(bool sent) {
   std::lock_guard lock(mutex_);
   if (sent) last_activity_ = Clock::now();
   --active_requests_;
+}
+
+bool Session::Answering() const {
+  std::lock_guard lock(mutex_);
+  return active_requests_ > queued_for_engine_;
 }
 
 void Session::EnterEngineQueue() {
@@ -618,6 +628,54 @@ std::vector<std::shared_ptr<Session>> SessionRegistry::All() const {
 std::size_t SessionRegistry::size() const {
   std::lock_guard lock(mutex_);
   return sessions_.size();
+}
+
+}  // namespace chargewire::detail
+
+namespace chargewire::detail {
+
+void AliasRegistry::Add(const std::string& session_id, const std::string& statement_id, int64_t partition,
+                        Target target) {
+  std::lock_guard lock(mutex_);
+  const Key key{session_id, statement_id, partition};
+  if (!aliases_.contains(key)) order_.push_back(key);
+  aliases_[key] = std::move(target);
+  while (order_.size() > kMost) {
+    aliases_.erase(order_.front());
+    order_.pop_front();
+  }
+  // Dead ones (their session gone) go when they are met.
+  for (auto it = aliases_.begin(); it != aliases_.end();) {
+    if (it->second.session.expired()) {
+      it = aliases_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+std::optional<std::pair<std::shared_ptr<Session>, std::string>> AliasRegistry::Resolve(const std::string& session_id,
+                                                                                      const std::string& statement_id,
+                                                                                      std::optional<int64_t> partition,
+                                                                                      const Principal& principal) {
+  std::lock_guard lock(mutex_);
+  auto found = partition ? aliases_.find(Key{session_id, statement_id, *partition})
+                         : aliases_.lower_bound(Key{session_id, statement_id, 0});
+  if (found == aliases_.end() || std::get<0>(found->first) != session_id || std::get<1>(found->first) != statement_id) {
+    return std::nullopt;
+  }
+  if (found->second.principal != principal.name || found->second.authority_key != principal.authority_key) return std::nullopt;
+  auto session = found->second.session.lock();
+  if (!session) {
+    aliases_.erase(found);
+    return std::nullopt;
+  }
+  return std::make_pair(std::move(session), found->second.statement_id);
+}
+
+std::size_t AliasRegistry::size() const {
+  std::lock_guard lock(mutex_);
+  return aliases_.size();
 }
 
 }  // namespace chargewire::detail

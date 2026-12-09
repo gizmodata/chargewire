@@ -94,6 +94,23 @@ TEST_F(SessionLifetime, ARequestAfterAnIdleCloseGetsSessionNotFound) {
   ExpectNotFound([&] { session->StartRequest(); });
 }
 
+// Time the server did not run is excused: the session's idle time leaves it out, up to now.
+TEST_F(SessionLifetime, AnExcusedGapIsNotIdleness) {
+  const auto start = Clock::now();
+  auto idle = NewSession();
+  auto excused = NewSession();
+  const auto cutoff = Clock::now();  // both idle since at or before it
+  // The clock moves past the cutoff: no fixed sleep, so no load can make it too short.
+  while (Clock::now() <= cutoff) {
+  }
+  // The server did not run for all of the session's idle time, up to now: past the cutoff.
+  excused->Excuse(Clock::now() - start);
+  EXPECT_FALSE(excused->CloseIfIdle(cutoff, CancelReason::kSessionClosed));
+  EXPECT_TRUE(idle->CloseIfIdle(cutoff, CancelReason::kSessionClosed));
+  excused->Excuse(std::chrono::hours(1));  // never later than now
+  EXPECT_TRUE(excused->CloseIfIdle(Clock::now() + std::chrono::milliseconds(1), CancelReason::kSessionClosed));
+}
+
 // Whatever closed it (a sweep, KILL SESSION, DELETE), a session closed after the request
 // touched it takes no new statement or ingest: they would run in a session being torn
 // down, never cancelled by its close.

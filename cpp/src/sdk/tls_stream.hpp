@@ -39,7 +39,7 @@ class TlsStream {
   // Most plaintext one write encrypts; a larger write is completed in several.
   static constexpr std::size_t kMaxWrite = 1024 * 1024;
 
-  TlsStream(next_layer_type next, SSL_CTX* context);
+  TlsStream(next_layer_type next, SSL_CTX* context, Clock::duration write_timeout);
   ~TlsStream();
   TlsStream(const TlsStream&) = delete;
   TlsStream& operator=(const TlsStream&) = delete;
@@ -230,7 +230,12 @@ class TlsStream {
               }
               if (!ec) ec = std::get<0>(co_await self->AwaitSend(kTuple));
               self->send_time_ += std::chrono::steady_clock::now() - send_started;
-              if (!ec && !self->output_.empty()) self->StartSend();
+              if (!ec && !self->output_.empty()) {
+                // Beast leaves a pending write's timer alone. The HTTP writer may
+                // have set its deadline while the previous send was still in flight.
+                self->next_.expires_after(self->write_timeout_);
+                self->StartSend();
+              }
               self->writing_ = false;
               co_yield state.complete(ec, ec ? 0 : consumed);
             },
@@ -259,6 +264,7 @@ class TlsStream {
   friend struct TlsBio;
 
   next_layer_type next_;
+  const Clock::duration write_timeout_;
   SSL* ssl_ = nullptr;
   bool writing_ = false;
   bool sending_in_flight_ = false;
