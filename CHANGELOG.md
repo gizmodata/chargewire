@@ -7,6 +7,8 @@ spec's version is the repository's version.
 
 ## [Unreleased]
 
+## [2.7.0] - 2026-12-09
+
 ### Fixed
 
 - A server serving TLS no longer keeps a small piece of memory (an OpenSSL BIO, a few hundred
@@ -30,10 +32,6 @@ spec's version is the repository's version.
 - On Windows, that held only for writes of up to a send buffer: an overlapped send of a
   megabyte completes when its last byte is sent, so a slow reader was dropped mid-write
   while it took bytes. The server now writes at most 64 KiB at a time there.
-
-### Changed
-
-- Merge upstream 2.6.2 with the distributed-query extensions below.
 
 ### Added
 
@@ -68,10 +66,11 @@ spec's version is the repository's version.
   closes the connection and ends the call with `client_wait_abandoned`. For callers that
   know more than the socket does: that the server no longer answers elsewhere, or that
   nobody wants the answer any more.
-- Distributed-query extensions: engine-provided statement distribution details,
-  remote result partitions (`result_locations`, `Chargewire-Serve-As`, and
-  `follow_locations`), and statement-release notifications for remote cleanup.
-- Keep progress observation active while pass-through partitions are being consumed.
+- Distributed statements: a statement document may carry engine-provided distribution
+  details (`distribution`), a result may be served as partitions held elsewhere
+  (`result_locations`, `Chargewire-Serve-As`, `follow_locations`), and a server is told when
+  a statement is released so it can clean up remote state.
+- Progress observation stays active while pass-through result partitions are being read.
 
 ## [2.6.2] - 2026-11-22
 
