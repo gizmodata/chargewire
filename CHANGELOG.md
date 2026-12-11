@@ -7,6 +7,10 @@ spec's version is the repository's version.
 
 ## [Unreleased]
 
+### Changed
+
+- Instrumented builds can scale the finishing query in the graceful-shutdown conformance test.
+
 ## [2.7.0] - 2026-12-09
 
 ### Fixed
