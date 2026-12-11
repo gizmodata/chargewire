@@ -27,11 +27,16 @@ from chargewire import ARROW_STREAM, Chargewire
 pytestmark = pytest.mark.own_server
 
 SLOW = "SELECT sum(i) FROM range(100000000000) t(i)"  # runs until stopped
-# Running when the signal comes (it is sent right after the submit), and short enough to
-# finish well inside the grace period even on a sanitizer build.
-MEDIUM = "SELECT sum(i) AS s FROM range(1000000000) t(i)"
 GRACE_SECONDS = 30
 EOS = b"\xff\xff\xff\xff\x00\x00\x00\x00"
+
+
+# Running when the signal comes (it is sent right after the submit), and short enough to
+# finish well inside the grace period even on a sanitizer build.
+def finishing_query() -> str:
+    scale = max(1.0, float(os.environ.get(key="CHARGEWIRE_TEST_TIMEOUT_SCALE", default="1")))
+    rows = max(1, round(number=1_000_000_000 / scale))
+    return f"SELECT sum(i) AS s FROM range({rows}) t(i)"
 
 
 def binary() -> str:
@@ -56,7 +61,7 @@ def test_one_signal_drains_running_work_and_refuses_new_work():
                                                  headers=chargewire.headers(Accept=ARROW_STREAM), json={"sql": SLOW})
         slow = slow_client.send(request=slow_request, stream=True)
         assert slow.status_code == 200, slow.read()
-        medium = chargewire.submit(session_id=finishing, sql=MEDIUM, headers={"Prefer": "respond-async"}).json()
+        medium = chargewire.submit(session_id=finishing, sql=finishing_query(), headers={"Prefer": "respond-async"}).json()
 
         signalled = time.monotonic()
         server.process.send_signal(STOP_SIGNAL)  # one signal: drain, don't stop

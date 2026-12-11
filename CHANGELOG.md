@@ -7,6 +7,14 @@ spec's version is the repository's version.
 
 ## [Unreleased]
 
+### Fixed
+
+- The C++ SDK slow-reader test keeps its receive window small on macOS loopback so reads remain visible to the sender during the write timeout.
+
+### Changed
+
+- Instrumented builds can scale the finishing query in the graceful-shutdown conformance test.
+
 ## [2.7.0] - 2026-12-09
 
 ### Fixed

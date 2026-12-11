@@ -135,3 +135,5 @@ values). The drivers' own suites test them.
 
 §2.1's "say so in its documentation" (a base path other than `/chargewire`) and §4.4's "end TLS
 at the server" are about documentation and deployment.
+
+Set `CHARGEWIRE_TEST_TIMEOUT_SCALE` to the slowdown factor for instrumented builds. The drain test scales the finishing query's row count and keeps the 30 s grace period.

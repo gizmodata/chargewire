@@ -5,8 +5,15 @@
 // started in the test process whose engine hands out one large result.
 #include <gtest/gtest.h>
 
+#ifdef __APPLE__
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#endif
+
 #include <arrow/api.h>
 #include <boost/asio.hpp>
+#include <boost/beast/core/flat_buffer.hpp>
+#include <boost/beast/http.hpp>
 #include <boost/json.hpp>
 #include <chrono>
 #include <memory>
@@ -139,14 +146,40 @@ TEST_F(WriteTimeout, AWriteThatTakesLongerThanTheLimitGoesOnWhileItsBytesAreTake
   net::io_context io;
   net::ip::tcp::socket socket(io);
   socket.open(net::ip::tcp::v4());
-  socket.set_option(net::socket_base::receive_buffer_size(64 * 1024));
+  constexpr int kReceiveBytes = 64 * 1024;
+  socket.set_option(net::socket_base::receive_buffer_size(kReceiveBytes));
   socket.connect(net::ip::tcp::endpoint(net::ip::make_address("127.0.0.1"), server_->port()));
-  const std::string body = R"({"sql":"megabytes 8"})";
-  const std::string request = "POST /chargewire/v1/sessions/" + session_->id() + "/statements HTTP/1.1\r\n"
-                              "Host: 127.0.0.1\r\nAuthorization: Bearer " + client_->access_token() + "\r\n"
-                              "Accept: application/vnd.apache.arrow.stream\r\nContent-Type: application/json\r\n"
-                              "Connection: close\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
-  net::write(socket, net::buffer(request));
+#ifdef __APPLE__
+  // Darwin can grow even a fixed receive buffer in increments of 16 TCP segments.
+  // With 16 KiB loopback segments a 64 KiB request grows past 320 KiB, hiding reads from the sender.
+  // Use normal Ethernet-sized segments before restoring the intended receive buffer.
+  const int max_segment = 1460;
+  ASSERT_EQ(::setsockopt(socket.native_handle(), IPPROTO_TCP, TCP_MAXSEG, &max_segment, sizeof(max_segment)), 0);
+  socket.set_option(net::socket_base::receive_buffer_size(kReceiveBytes));
+#endif
+  namespace http = boost::beast::http;
+  http::request<http::string_body> request{
+      http::verb::post, "/chargewire/v1/sessions/" + session_->id() + "/statements", 11};
+  request.set(http::field::host, "127.0.0.1");
+  request.set(http::field::authorization, "Bearer " + client_->access_token());
+  request.set(http::field::accept, "application/vnd.apache.arrow.stream");
+  request.set(http::field::content_type, "application/json");
+#ifdef __APPLE__
+  // The handshake already advertised the larger window. Exchange a result to let
+  // that credit drain before timing a response against the bounded receive window.
+  request.body() = R"({"sql":"megabytes 1"})";
+  request.prepare_payload();
+  http::write(socket, request);
+  boost::beast::flat_buffer buffer;
+  http::response<http::string_body> warmup;
+  http::read(socket, buffer, warmup);
+  ASSERT_EQ(warmup.result(), http::status::ok);
+  ASSERT_GE(warmup.body().size(), 1024u * 1024);
+#endif
+  request.body() = R"({"sql":"megabytes 8"})";
+  request.keep_alive(false);
+  request.prepare_payload();
+  http::write(socket, request);
   std::string tail;  // the last bytes read: a complete chunked body ends with its last chunk
   std::size_t total = 0;
   std::vector<char> piece(24 * 1024);
@@ -160,6 +193,10 @@ TEST_F(WriteTimeout, AWriteThatTakesLongerThanTheLimitGoesOnWhileItsBytesAreTake
     if (ec) break;
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
+  net::socket_base::receive_buffer_size effective;
+  socket.get_option(effective);
+  // Linux reports twice the requested size to account for socket bookkeeping.
+  EXPECT_LE(effective.value(), 2 * kReceiveBytes);
   EXPECT_GT(total, std::size_t{8} * 1024 * 1024) << "the stream was cut after " << total << " bytes";
   EXPECT_TRUE(tail.ends_with("\r\n0\r\n\r\n")) << "the body did not end with its last chunk";
   EXPECT_GT(std::chrono::steady_clock::now() - started, 6 * kTimeout);
