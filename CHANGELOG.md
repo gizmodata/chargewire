@@ -7,6 +7,8 @@ spec's version is the repository's version.
 
 ## [Unreleased]
 
+## [2.7.1] - 2026-12-11
+
 ### Fixed
 
 - The C++ SDK slow-reader test keeps its receive window small on macOS loopback so reads remain visible to the sender during the write timeout.
@@ -1360,6 +1362,7 @@ the drafts; nobody depended on the drafts, so none has a fallback.
   is the administrator with all of DuckDB's file, network and extension access, and it has
   no users, access control or file guards. Production use is Hardcharger.
 
-[Unreleased]: https://github.com/gizmodata/chargewire/compare/v1.0.1...HEAD
+[Unreleased]: https://github.com/gizmodata/chargewire/compare/v2.7.1...HEAD
+[2.7.1]: https://github.com/gizmodata/chargewire/compare/v2.7.0...v2.7.1
 [1.0.1]: https://github.com/gizmodata/chargewire/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/gizmodata/chargewire/releases/tag/v1.0.0
