@@ -347,6 +347,7 @@ class ClientCore {
                                                         : std::chrono::milliseconds(0),
                                                  resume ? options.on_resuming : nullptr);
     transport->SetWaitCheck(wait_check);
+    transport->SetHeard(heard);
     return transport;
   }
   // Gives a connection back for the next session or stream; one that is not idle (a
@@ -367,6 +368,8 @@ class ClientCore {
   mutable std::atomic<uint64_t> connections_opened{0};
   // What every connection of this client asks while it waits (Client::SetWaitCheck).
   std::shared_ptr<detail::WaitCheck> wait_check = std::make_shared<detail::WaitCheck>();
+  // Whether the server answered any of them (Error::answered).
+  std::shared_ptr<std::atomic<bool>> heard = std::make_shared<std::atomic<bool>>(false);
 
   // A server released before the protocol's rename has no discovery document at the
   // current root, only at its old one; the client then speaks the old spelling to it
@@ -379,7 +382,8 @@ class ClientCore {
     std::call_once(dialect_once, [this] {
       Transport probe(options.host, options.port, tls, options.connect_timeout);
       probe.SetWaitCheck(wait_check);
-      LimitDiscovery(probe);
+      probe.SetHeard(heard);
+      LimitDiscovery(probe, ask_again_by.exchange({}));
       Reply current = probe.Exchange(Request(http::verb::get, options.base_path, false));
       auto object = current.status == 200 ? ParseObject(current.body) : std::nullopt;
       if (object && String(*object, "protocol") == "chargewire") {
@@ -397,9 +401,13 @@ class ClientCore {
 
   // What login_timeout bounds: a discovery request, opening its connection included; and each
   // try of a sign-in or a session's creation, which a server that resumes may hold for a while.
-  void LimitDiscovery(Transport& transport) const {
-    if (options.login_timeout.count() > 0) transport.AnswerBy(std::chrono::steady_clock::now() + options.login_timeout);
+  // `by`: when a first try left off (ConnectLazily), the moment that one had to be answered by.
+  void LimitDiscovery(Transport& transport, std::chrono::steady_clock::time_point by = {}) const {
+    if (options.login_timeout.count() <= 0) return;
+    const auto now = std::chrono::steady_clock::now();
+    transport.AnswerBy(by > now ? by : now + options.login_timeout);
   }
+  std::atomic<std::chrono::steady_clock::time_point> ask_again_by{std::chrono::steady_clock::time_point{}};
   void LimitSignIn(Transport& transport) const {
     if (options.login_timeout.count() > 0) transport.AnswerWithin(std::max(options.login_timeout, options.min_sign_in_wait));
   }
@@ -543,16 +551,24 @@ class ClientCore {
 
   // Lazy connect (§11.2, ConnectOptions::connect_lazily_when_stopped): whether sign-ins and new
   // sessions wait for the first request that does work. A discovery that fails decides
-  // nothing: the client connects as usual, and the sign-in reports what is wrong. With a
-  // login_timeout a server that was not reached is reported at once: asking again would wait
-  // as long again.
+  // nothing: the client connects as usual, asking again (a first connection the network drops
+  // is no reason to fail), and that reports what is wrong. With a login_timeout the two tries
+  // share it, so a server that did not answer in time is reported at once.
   bool ConnectLazily() {
     if (!options.connect_lazily_when_stopped) return false;
     std::lock_guard lock(auth_mutex);
+    const auto by = std::chrono::steady_clock::now() + options.login_timeout;
     try {
       AskDiscovery();
     } catch (const Error& e) {
-      if (options.login_timeout.count() > 0 && e.IsTransport()) throw;
+      if (options.login_timeout.count() <= 0) return false;
+      // This client's own limit; the system's, which comes sooner, has words of its own.
+      const bool in_time = e.failure() != Failure::kNoAnswer && e.failure() != Failure::kHandshakeTimedOut &&
+                           (e.failure() != Failure::kConnectTimedOut || !e.technical().empty());
+      // Nor is a name looked up again that took all this time to not be found.
+      const bool lookup = e.failure() == Failure::kHostNotFound || e.failure() == Failure::kHostLookupFailed;
+      if (!in_time || (lookup && std::chrono::steady_clock::now() >= by)) throw;
+      ask_again_by = by;
       return false;
     }
     return stopped;
@@ -619,7 +635,13 @@ class SessionCore : public std::enable_shared_from_this<SessionCore> {
     client->LimitSignIn(*created);
     auto request = client->Request(http::verb::post, client->V1("/sessions"), true);
     ClientCore::SetJson(request, json::object{{"options", options}});
-    Reply reply = created->Exchange(std::move(request));
+    Reply reply;
+    try {
+      reply = created->Exchange(std::move(request), nullptr, kNoTimeout, &reply);
+    } catch (const Error&) {
+      EndGivenUp(reply);
+      throw;
+    }
     if (reply.status != 201 && reply.status != 200) throw ProblemOf(reply);
     auto object = ParseObject(reply.body);
     if (!object || String(*object, "session_id").empty()) {
@@ -647,6 +669,20 @@ class SessionCore : public std::enable_shared_from_this<SessionCore> {
     if (const auto* value = object->if_contains("options"); value && value->is_object()) session_options = value->as_object();
     created->ClearAnswerLimit();
     transport = std::move(created);  // kept for the session's statements
+  }
+  // A session whose answer broke off after its headers exists on the server, and they say where:
+  // it is ended rather than left to idle out.
+  void EndGivenUp(const Reply& answer) {
+    if (answer.status != 201) return;
+    const std::string location(answer.headers[http::field::location]);
+    const auto slash = location.rfind('/');
+    if (slash == std::string::npos || slash + 1 == location.size()) return;
+    try {
+      auto transport = client->NewTransport(kCloseLimit, /*resume=*/false);
+      transport->Exchange(client->Request(http::verb::delete_, client->V1("/sessions" + location.substr(slash)), true, /*renew=*/false),
+                          nullptr, kCloseLimit);
+    } catch (const std::exception&) {
+    }
   }
   // Whether a session document, or the answer to an options request, shows read_only true.
   static bool ConfirmsReadOnly(const json::object& answer) {

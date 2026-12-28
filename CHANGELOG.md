@@ -11,19 +11,25 @@ spec's version is the repository's version.
 
 - C++ client: `ConnectOptions::login_timeout` (off by default) bounds the wait for a server that takes
   the connection and never answers: the discovery request, opening its connection included, and each
-  try of a sign-in or a session's creation (those at least `min_sign_in_wait`, 30 s, since a server
-  that resumes may hold one). It never cuts short a statement, the retries for a resuming server or a
-  person's browser sign-in. With it, a lazy connect (`connect_lazily_when_stopped`) reports a server it
-  could not reach at once, instead of trying a second time and taking twice as long.
+  try of a sign-in or a session's creation, from sending it to the end of its answer (those at least
+  `min_sign_in_wait`, 2 minutes, since a server may be resuming or busy). It never cuts short a statement, the retries for a resuming server or a
+  person's browser sign-in. With it, the two tries a lazy connect (`connect_lazily_when_stopped`) makes to
+  reach a server share that time instead of taking twice as long.
 - C++ client: `Error::failure()` says why a server could not be reached (host name not found, nothing
-  listening, no answer, no TLS, an untrusted, expired, not yet valid or wrong-name certificate, another
-  web server) and `Error::technical()` gives the system's or OpenSSL's own words, for programs that
+  listening, no answer, no TLS, an untrusted, expired, not yet valid or wrong-name certificate, a client
+  certificate required or refused, another web server), `Error::answered()` whether the server had
+  answered this client before, and `Error::technical()` gives the system's or OpenSSL's own words, for programs that
   explain the error themselves. Codes, statuses and texts are as before.
 
 ### Fixed
 
 - C++ client: an answer with no body that also closes the connection (`Content-Length: 0`,
   `Connection: close`) crashed the client.
+- C++ client: when a host name has several addresses, one that is dead no longer uses up the whole connect
+  timeout: the next is tried after a second (or its share of the timeout, when that is less), without
+  giving up the first.
+- C++ client: a request that ran out of time on a kept-alive connection was sent a second time.
+- C++ client: a session whose creation broke off after the answer's headers is ended, not left behind.
 
 ## [2.7.1] - 2026-12-11
 

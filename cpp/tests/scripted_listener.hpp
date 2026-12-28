@@ -33,9 +33,9 @@ struct TestCertificate {
 };
 
 // A certificate for `name` ("DNS:localhost", "IP:127.0.0.1"), valid from `from_days` to `to_days`
-// from now, signed by `issuer` or by itself.
+// from now, signed by `issuer` or by itself. `name` "" for none. `common_name`: the subject's.
 inline TestCertificate MakeCertificate(const std::string& name, int from_days, int to_days,
-                                       const TestCertificate* issuer = nullptr, bool ca = false) {
+                                       const TestCertificate* issuer = nullptr, bool ca = false, std::string common_name = "") {
   auto pem = [](auto&& write) {
     std::unique_ptr<BIO, decltype(&BIO_free)> bio(BIO_new(BIO_s_mem()), &BIO_free);
     write(bio.get());
@@ -52,7 +52,7 @@ inline TestCertificate MakeCertificate(const std::string& name, int from_days, i
   X509_time_adj_ex(X509_getm_notBefore(cert.get()), from_days, -60, nullptr);
   X509_time_adj_ex(X509_getm_notAfter(cert.get()), to_days, 0, nullptr);
   X509_set_pubkey(cert.get(), key.get());
-  const std::string common_name = ca ? "Test CA" : "Test server";
+  if (common_name.empty()) common_name = ca ? "Test CA" : "Test server";
   auto* subject = X509_get_subject_name(cert.get());
   X509_NAME_add_entry_by_txt(subject, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(common_name.c_str()), -1, -1, 0);
   Cert issuer_cert(nullptr, &X509_free);
@@ -75,7 +75,7 @@ inline TestCertificate MakeCertificate(const std::string& name, int from_days, i
     X509_EXTENSION_free(extension);
   };
   if (ca) extend(NID_basic_constraints, "critical,CA:TRUE");
-  extend(NID_subject_alt_name, name);
+  if (!name.empty()) extend(NID_subject_alt_name, name);
   if (X509_sign(cert.get(), issuer_key ? issuer_key.get() : key.get(), EVP_sha256()) == 0) {
     throw std::runtime_error("cannot sign the certificate");
   }
@@ -83,7 +83,7 @@ inline TestCertificate MakeCertificate(const std::string& name, int from_days, i
           pem([&](BIO* bio) { PEM_write_bio_PrivateKey(bio, key.get(), nullptr, nullptr, 0, nullptr, nullptr); })};
 }
 
-// A folder for one test's files, gone with it.
+// A folder for one test's files, gone with it. Names are UTF-8, on Windows too.
 class TestFolder {
  public:
   TestFolder() {
@@ -95,21 +95,34 @@ class TestFolder {
     std::filesystem::remove_all(path_, ignored);
   }
   std::string Write(const std::string& name, const std::string& text) const {
-    std::ofstream(path_ / name, std::ios::binary) << text;
-    return (path_ / name).string();
+    const auto path = path_ / std::filesystem::path(std::u8string(name.begin(), name.end()));
+    std::ofstream(path, std::ios::binary) << text;
+    return Utf8(path);
   }
-  std::string path() const { return path_.string(); }
+  std::string path() const { return Utf8(path_); }
 
  private:
+  static std::string Utf8(const std::filesystem::path& path) {
+    const auto text = path.u8string();
+    return {text.begin(), text.end()};
+  }
+
   std::filesystem::path path_;
+};
+
+// What a TLS listener asks of its clients: a certificate signed by `ca`.
+struct ClientCheck {
+  std::string ca;
+  bool tls12 = false;  // speak TLS 1.2, where a refusal is part of the handshake
 };
 
 class ScriptedListener {
  public:
   // `answer` unset: a connection is taken and nothing is ever sent on it. Set: once the client
   // has sent something, it gets these bytes ("" for none) and the connection is closed.
-  explicit ScriptedListener(std::optional<std::string> answer, std::optional<TestCertificate> tls = std::nullopt)
-      : answer_(std::move(answer)), tls_(std::move(tls)), acceptor_(io_, {boost::asio::ip::make_address("127.0.0.1"), 0}) {
+  explicit ScriptedListener(std::optional<std::string> answer, std::optional<TestCertificate> tls = std::nullopt,
+                            std::optional<ClientCheck> clients = std::nullopt)
+      : answer_(std::move(answer)), tls_(std::move(tls)), clients_(std::move(clients)), acceptor_(io_, {boost::asio::ip::make_address("127.0.0.1"), 0}) {
     port_ = acceptor_.local_endpoint().port();
     thread_ = std::thread([this] { Run(); });
   }
@@ -156,6 +169,11 @@ class ScriptedListener {
       boost::asio::ssl::context context(boost::asio::ssl::context::tls_server);
       context.use_certificate_chain(boost::asio::buffer(tls_->certificate));
       context.use_private_key(boost::asio::buffer(tls_->key), boost::asio::ssl::context::pem);
+      if (clients_) {
+        context.add_certificate_authority(boost::asio::buffer(clients_->ca));
+        context.set_verify_mode(boost::asio::ssl::verify_peer | boost::asio::ssl::verify_fail_if_no_peer_cert);
+        if (clients_->tls12) SSL_CTX_set_max_proto_version(context.native_handle(), TLS1_2_VERSION);
+      }
       boost::asio::ssl::stream<tcp::socket&> stream(socket, context);
       stream.handshake(boost::asio::ssl::stream_base::server, ec);
       if (!ec) stream.read_some(boost::asio::buffer(buffer), ec);
@@ -172,6 +190,7 @@ class ScriptedListener {
 
   std::optional<std::string> answer_;
   std::optional<TestCertificate> tls_;
+  std::optional<ClientCheck> clients_;
   boost::asio::io_context io_;
   tcp::acceptor acceptor_;
   uint16_t port_ = 0;
@@ -181,6 +200,30 @@ class ScriptedListener {
   std::vector<std::shared_ptr<tcp::socket>> sockets_;
   std::vector<std::thread> connections_;
   std::thread thread_;
+};
+
+// An address that takes no connection and doesn't refuse one either, as a dead machine's: a
+// listener whose queue is full. (Windows refuses instead.)
+class DeadAddress {
+ public:
+  DeadAddress() : acceptor_(io_) {
+    const boost::asio::ip::tcp::endpoint any(boost::asio::ip::make_address("127.0.0.1"), 0);
+    acceptor_.open(any.protocol());
+    acceptor_.bind(any);
+    acceptor_.listen(1);  // macOS takes 0 for "as many as there can be"
+    endpoint_ = acceptor_.local_endpoint();
+    for (int i = 0; i < 16; i++) {
+      queued_.push_back(std::make_unique<boost::asio::ip::tcp::socket>(io_));
+      queued_.back()->async_connect(endpoint_, [](boost::system::error_code) {});  // begun, and never waited for
+    }
+  }
+  const boost::asio::ip::tcp::endpoint& endpoint() const { return endpoint_; }
+
+ private:
+  boost::asio::io_context io_;
+  boost::asio::ip::tcp::acceptor acceptor_;
+  boost::asio::ip::tcp::endpoint endpoint_;
+  std::vector<std::unique_ptr<boost::asio::ip::tcp::socket>> queued_;
 };
 
 // A port nothing listens on: one the system had free a moment ago. (Kept bound without a

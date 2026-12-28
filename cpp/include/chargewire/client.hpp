@@ -83,15 +83,17 @@ struct ConnectOptions {
   // Bounds the wait for answers while connecting; 0 (the default): none, a server that takes the
   // connection and says nothing is waited for without end. When set:
   // - the client's first request, its discovery request, is answered within this time, opening
-  //   its connection included. A sign-in or a new session that finds it unanswered fails with
-  //   that error; without this limit a lazy connect (below) asks a second time.
-  // - every try of a sign-in request and of a session's creation is answered within this time
-  //   or min_sign_in_wait, whichever is longer: a server that resumes may hold a sign-in up to
-  //   25 s (spec §11.2). Its server_resuming answers are retried for resume_timeout as ever,
-  //   and a browser sign-in waits for the person as long as SignInWithBrowser says.
+  //   its connection included. A lazy connect (below) whose first try the network drops asks a
+  //   second time, in what is left of it; without this limit it does so after a timeout too.
+  //   Looking the host name up is not counted: the system's resolver can't be interrupted.
+  // - every try of a sign-in request and of a session's creation is answered to its end within
+  //   this time or min_sign_in_wait, whichever is longer: a server that resumes may hold a
+  //   sign-in (spec §11.2), and one under load takes its time. Its server_resuming answers are
+  //   retried for resume_timeout as ever, and a browser sign-in waits for the person as long
+  //   as SignInWithBrowser says. A request given up on is never sent again.
   // Statements and their results are never bounded by it.
   std::chrono::milliseconds login_timeout{0};
-  std::chrono::milliseconds min_sign_in_wait{30000};
+  std::chrono::milliseconds min_sign_in_wait{120000};
   // How long to keep sending a request again that the server answers with server_resuming
   // (spec §11.2: a stopped server starting again), waiting its Retry-After (3 s when it
   // sends none, at least 1 s, at most 60 s) between attempts; then the call throws that error. Every
@@ -132,6 +134,7 @@ std::string BaseUrl(const ConnectOptions& options);
 enum class Failure {
   kNone,                    // not a failure to reach the server, or not known
   kHostNotFound,            // the host name was not resolved
+  kHostLookupFailed,        // the name service did not answer; whether the name exists is not known
   kConnectFailed,           // nothing accepted the connection (refused, unreachable)
   kConnectTimedOut,         // nothing accepted the connection in time
   kHandshakeTimedOut,       // accepted, but the TLS handshake was not answered in time
@@ -139,11 +142,17 @@ enum class Failure {
   kNotTls,                  // the server answered the TLS handshake without TLS
   kHandshakeClosed,         // the server closed the connection during the TLS handshake
   kCertificateUntrusted,    // no trusted certificate authority signed the server's certificate
+  kCertificateChainIncomplete,  // an intermediate CA is trusted, but not the CA that signed that one
   kCertificateExpired,      // it, or a CA certificate above it, has expired
   kCertificateNotYetValid,  // it, or a CA certificate above it, is not valid yet
   kCertificateWrongName,    // it does not name the host connected to
+  kCertificateNameNotListed,  // it names that IP address, but as its Common Name, which doesn't count
   kCertificateRefused,      // it does not verify for another reason (technical() says which)
-  kNoHttpAnswer,            // the connection ended, or brought no HTTP, where an answer was due
+  kClientCertificateRequired,  // the server wants a client certificate, and none was sent
+  kClientCertificateRefused,   // the server refused the client certificate that was sent
+  kNoHttpAnswer,            // the connection ended where an answer was due
+  kTlsAnswer,               // the server answered a request without TLS with a TLS alert
+  kNotHttp,                 // the server answered with something other than HTTP
   kNotChargewire,           // an HTTP answer, but not one a Chargewire server gives
 };
 
@@ -169,6 +178,9 @@ class Error : public std::runtime_error {
   // own words for it ("Connection refused", "certificate has expired"), when there are any.
   Failure failure() const { return failure_; }
   const std::string& technical() const { return technical_; }
+  // Whether this client had an HTTP answer from the server, or part of one, before this
+  // failure: its address, port and encryption are then right.
+  bool answered() const { return answered_; }
 
   // A statement that was cancelled (by a client, a timeout, a kill, ...).
   bool IsCancelled() const { return code_ == "statement_cancelled" || code_ == "statement_timeout"; }
@@ -183,6 +195,7 @@ class Error : public std::runtime_error {
     technical_ = std::move(technical);
     return std::move(*this);
   }
+  void set_answered(bool answered) { answered_ = answered; }
 
  private:
   int status_;
@@ -194,6 +207,7 @@ class Error : public std::runtime_error {
   std::string cancel_reason_;
   Failure failure_ = Failure::kNone;
   std::string technical_;
+  bool answered_ = false;
 };
 
 // ---- Documents ----

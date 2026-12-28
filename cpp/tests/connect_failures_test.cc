@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <mutex>
@@ -12,6 +13,7 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include "chargewire/client.hpp"
 #include "scripted_listener.hpp"
@@ -208,7 +210,205 @@ TEST(ConnectFailures, EncryptionThatDoesNotMatch) {
 
   // A TLS server's alert, read as an HTTP answer.
   ScriptedListener alert(std::string("\x15\x03\x01\x00\x02\x02\x46\r\n\r\n", 11));
-  EXPECT_EQ(SignInError(To(alert.port(), false)).failure(), Failure::kNoHttpAnswer);
+  EXPECT_EQ(SignInError(To(alert.port(), false)).failure(), Failure::kTlsAnswer);
+  // The alert as it really comes: seven bytes and no line end.
+  ScriptedListener bare(std::string("\x15\x03\x01\x00\x02\x02\x46", 7));
+  EXPECT_EQ(SignInError(To(bare.port(), false)).failure(), Failure::kTlsAnswer);
+  // Something else altogether, an SSH server here.
+  ScriptedListener ssh("SSH-2.0-OpenSSH_9.9\r\n");
+  const auto other = SignInError(To(ssh.port(), false));
+  EXPECT_EQ(other.failure(), Failure::kNotHttp) << other.detail();
+  EXPECT_TRUE(other.answered());
+}
+
+TEST(ConnectFailures, AFirstConnectionTheNetworkDropsIsMadeAgain) {
+  for (const std::string base : {"/chargewire", "/elsewhere"}) {
+    StubServer stub([&](const Seen& request, int) {
+      if (request.method == "GET") return Discovery();
+      return request.target.ends_with("/sessions") ? Created() : Token();
+    });
+    stub.DropConnections(1);
+    auto options = stub.Options();
+    options.base_path = base;
+    options.connect_lazily_when_stopped = true;
+    options.login_timeout = 30s;
+    wc::Client client(options);
+    EXPECT_NO_THROW(client.SignInWithPassword("joe", "pw")) << base;
+  }
+}
+
+TEST(ConnectFailures, BothTriesOfTheFirstRequestShareTheLoginTimeout) {
+  // Dropped after 600 ms, then taken without an answer: given up after 1.5 s, not 2.1 s.
+  boost::asio::io_context io;
+  boost::asio::ip::tcp::acceptor front(io, {boost::asio::ip::make_address("127.0.0.1"), 0});
+  boost::asio::ip::tcp::socket first(io), second(io);
+  std::thread accepting([&] {
+    boost::system::error_code ec;
+    front.accept(first, ec);
+    std::this_thread::sleep_for(600ms);
+    first.close(ec);
+    front.accept(second, ec);
+  });
+  auto options = To(front.local_endpoint().port());
+  options.login_timeout = 1500ms;
+  const auto started = steady_clock::now();
+  const auto error = SignInError(options);
+  const auto took = steady_clock::now() - started;
+  {  // wakes the accept, should there have been one try only
+    boost::asio::ip::tcp::socket poke(io);
+    boost::system::error_code ignored;
+    poke.connect(front.local_endpoint(), ignored);
+  }
+  accepting.join();
+  EXPECT_EQ(error.failure(), Failure::kNoAnswer) << error.detail();
+  EXPECT_GE(took, 1400ms);
+  if (Patience() == 1) {
+    EXPECT_LT(took, 2050ms);
+  }
+}
+
+TEST(ConnectFailures, ARequestThatTimedOutIsNotSentAgain) {
+  // The sign-in goes over the connection the discovery used (a base path of its own).
+  std::atomic<bool> stop = false;
+  StubServer stub([&](const Seen& request, int) {
+    if (request.method == "GET") return Discovery();
+    while (!stop) std::this_thread::sleep_for(10ms);
+    return Token();
+  });
+  auto options = To(stub.port());
+  options.base_path = "/elsewhere";
+  options.login_timeout = options.min_sign_in_wait = 500ms;
+  const auto error = SignInError(options);
+  stop = true;
+  EXPECT_EQ(error.failure(), Failure::kNoAnswer) << error.detail();
+  EXPECT_TRUE(error.answered()) << "the discovery was answered";
+  EXPECT_EQ(stub.Count("POST", "/elsewhere/v1/auth/token"), 1);
+}
+
+TEST(ConnectFailures, OneTryHasOneLimitForItsHeaderAndBody) {
+  StubServer stub([&](const Seen& request, int) {
+    if (request.method == "GET") return Discovery();
+    std::this_thread::sleep_for(1200ms);
+    Answer answer = Token();
+    answer.unfinished = true;
+    return answer;
+  });
+  auto options = To(stub.port());
+  options.login_timeout = options.min_sign_in_wait = 2s;
+  const auto started = steady_clock::now();
+  const auto error = SignInError(options);
+  const auto took = steady_clock::now() - started;
+  EXPECT_EQ(error.failure(), Failure::kNoAnswer) << error.detail();
+  EXPECT_GE(took, 1900ms);
+  if (Patience() == 1) {
+    EXPECT_LT(took, 3100ms) << "the body had a limit of its own";
+  }
+}
+
+TEST(ConnectFailures, ASignInMayTakeTwoMinutesUnlessToldOtherwise) {
+  EXPECT_EQ(wc::ConnectOptions{}.min_sign_in_wait, 120s);
+}
+
+TEST(ConnectFailures, ASessionGivenUpOnIsEnded) {
+  StubServer stub([&](const Seen& request, int) -> Answer {
+    if (request.method == "GET") return Discovery();
+    if (request.method == "DELETE") return {204, "application/json", "", {}};
+    if (!request.target.ends_with("/sessions")) return Token();
+    Answer answer = Created();
+    answer.headers["Location"] = "/chargewire/v1/sessions/s77";
+    answer.unfinished = true;
+    return answer;
+  });
+  auto options = To(stub.port());
+  options.login_timeout = options.min_sign_in_wait = 500ms;
+  wc::Client client(options);
+  client.SignInWithPassword("joe", "pw");
+  EXPECT_THROW(client.CreateSession(), wc::Error);
+  EXPECT_EQ(stub.Count("POST", "/chargewire/v1/sessions"), 1);
+  EXPECT_EQ(stub.Count("DELETE", "/chargewire/v1/sessions/s77"), 1);
+}
+
+TEST(ConnectFailures, ADeadFirstAddressLeavesTimeForTheNext) {
+  StubServer stub([](const Seen& request, int) { return request.method == "GET" ? Discovery() : Token(); });
+  DeadAddress dead;
+  const boost::asio::ip::tcp::endpoint good(boost::asio::ip::make_address("127.0.0.1"), stub.port());
+  struct Resolver {
+    explicit Resolver(std::vector<boost::asio::ip::tcp::endpoint> addresses) {
+      wc::detail::SetResolverForTesting([addresses](const std::string&) { return addresses; });
+    }
+    ~Resolver() { wc::detail::SetResolverForTesting(nullptr); }
+  };
+  auto options = To(stub.port());
+  options.connect_timeout = options.login_timeout = 6s;
+  {
+    Resolver two({dead.endpoint(), good});
+    wc::Client client(options);
+    EXPECT_NO_THROW(client.SignInWithPassword("joe", "pw"));
+  }
+  {
+    Resolver refusing({{good.address(), ClosedPort()}, good});
+    wc::Client client(options);
+    EXPECT_NO_THROW(client.SignInWithPassword("joe", "pw"));
+  }
+#ifndef _WIN32
+  {
+    Resolver none({dead.endpoint(), dead.endpoint()});
+    options.connect_timeout = options.login_timeout = 1s;
+    const auto started = steady_clock::now();
+    EXPECT_EQ(SignInError(options).failure(), Failure::kConnectTimedOut);
+    EXPECT_GE(steady_clock::now() - started, 950ms);
+  }
+#endif
+}
+
+TEST(ConnectFailures, ClientCertificatesAreToldApart) {
+  const TestFolder folder;
+  const auto ca = MakeCertificate("DNS:ca", -10, 10, nullptr, true);
+  const auto alien = MakeCertificate("DNS:alien", -10, 10, nullptr, true, "Another CA");
+  const auto server = MakeCertificate("IP:127.0.0.1", -1, 1, &ca);
+  const auto good = MakeCertificate("DNS:joe", -1, 1, &ca);
+  const auto wrong = MakeCertificate("DNS:joe", -1, 1, &alien);
+  for (const bool tls12 : {false, true}) {
+    ScriptedListener listener(HttpAnswer("200 OK", "<html></html>"), server, chargewire_test_stub::ClientCheck{ca.certificate, tls12});
+    auto options = To(listener.port(), true, folder.Write("ca.pem", ca.certificate));
+    const auto none = SignInError(options);
+    EXPECT_EQ(none.failure(), Failure::kClientCertificateRequired) << tls12 << ": " << none.detail();
+    EXPECT_EQ(none.code(), tls12 ? "client_tls_failed" : "certificate_required");
+    options.tls.cert_file = folder.Write("wrong.pem", wrong.certificate);
+    options.tls.key_file = folder.Write("wrong.key", wrong.key);
+    const auto refused = SignInError(options);
+    EXPECT_EQ(refused.failure(), Failure::kClientCertificateRefused) << tls12 << ": " << refused.detail();
+    options.tls.cert_file = folder.Write("good.pem", good.certificate);
+    options.tls.key_file = folder.Write("good.key", good.key);
+    EXPECT_EQ(SignInError(options).failure(), Failure::kNotChargewire) << tls12;
+  }
+}
+
+TEST(ConnectFailures, AnIntermediateCaAloneIsToldFromAnUnknownOne) {
+  const TestFolder folder;
+  const auto root = MakeCertificate("DNS:root", -10, 10, nullptr, true, "Root CA");
+  const auto middle = MakeCertificate("DNS:middle", -10, 10, &root, true, "Middle CA");
+  ScriptedListener server(HttpAnswer("200 OK", "<html></html>"), MakeCertificate("IP:127.0.0.1", -1, 1, &middle));
+  const auto with = [&](const std::string& roots) { return SignInError(To(server.port(), true, folder.Write("roots.pem", roots))); };
+  EXPECT_EQ(with(middle.certificate).failure(), Failure::kCertificateChainIncomplete);
+  EXPECT_EQ(with(root.certificate).failure(), Failure::kCertificateUntrusted);
+  EXPECT_EQ(with(middle.certificate + root.certificate).failure(), Failure::kNotChargewire);
+}
+
+TEST(ConnectFailures, ACertificateForAnotherNameSaysWhichNamesItHas) {
+  const TestFolder folder;
+  const auto ca = MakeCertificate("DNS:ca", -10, 10, nullptr, true);
+  const auto with = [&](const TestCertificate& certificate) {
+    ScriptedListener server(HttpAnswer("200 OK", ""), certificate);
+    return SignInError(To(server.port(), true, folder.Write("ca.pem", ca.certificate)));
+  };
+  const auto other = with(MakeCertificate("DNS:db.example.com,IP:10.1.2.3", -1, 1, &ca));
+  EXPECT_EQ(other.failure(), Failure::kCertificateWrongName);
+  EXPECT_EQ(other.technical(), "it is for db.example.com, 10.1.2.3");
+  const auto common = with(MakeCertificate("", -1, 1, &ca, false, "db.example.com"));
+  EXPECT_EQ(common.failure(), Failure::kCertificateWrongName);
+  EXPECT_EQ(common.technical(), "it is for db.example.com");
+  EXPECT_EQ(with(MakeCertificate("", -1, 1, &ca, false, "127.0.0.1")).failure(), Failure::kCertificateNameNotListed);
 }
 
 TEST(ConnectFailures, AnotherWebServer) {

@@ -38,6 +38,7 @@ struct Answer {
   std::string content_type = "application/json";
   std::string body;
   std::map<std::string, std::string> headers;
+  bool unfinished = false;  // the body never ends: the client is left waiting for more of it
 };
 
 // One problem document of server_resuming, as a stand-in sends it; `retry_after` empty: no
@@ -104,6 +105,8 @@ class StubServer {
   }
 
   uint16_t port() const { return port_; }
+  // Closes the next `n` connections as soon as they are made.
+  void DropConnections(int n) { drop_ = n; }
 
   chargewire::client::ConnectOptions Options() const {
     chargewire::client::ConnectOptions options;
@@ -135,6 +138,10 @@ class StubServer {
       boost::system::error_code ec;
       acceptor_.accept(*socket, ec);
       if (ec || stopping_) break;
+      if (drop_ > 0) {
+        drop_--;
+        continue;
+      }
       std::lock_guard lock(mutex_);
       open_.push_back(socket.get());
       connections_.emplace_back([this, socket] {
@@ -172,6 +179,14 @@ class StubServer {
       response.body() = answer.body;
       response.keep_alive(request.keep_alive());
       response.prepare_payload();
+      if (answer.unfinished) {
+        response.content_length(answer.body.size() + 100);
+        http::serializer<false, http::string_body> serializer(response);
+        http::write_header(socket, serializer, ec);
+        char byte;
+        socket.read_some(net::buffer(&byte, 1), ec);  // until the client gives up
+        return;
+      }
       http::write(socket, response, ec);
       if (ec || !request.keep_alive()) return;
     }
@@ -182,6 +197,7 @@ class StubServer {
   tcp::acceptor acceptor_;
   uint16_t port_ = 0;
   std::atomic<bool> stopping_ = false;
+  std::atomic<int> drop_ = 0;
   std::mutex mutex_;
   std::vector<tcp::socket*> open_;
   std::vector<Seen> seen_;

@@ -123,6 +123,9 @@ std::chrono::milliseconds ResumeWait(std::string_view retry_after);
 // Tests only: replaces the wait between server_resuming attempts (nullptr: sleep).
 void SetResumeSleepForTesting(std::function<void(std::chrono::milliseconds)> sleep);
 
+// Tests only: the addresses a host name has (nullptr: ask the system).
+void SetResolverForTesting(std::function<std::vector<net::ip::tcp::endpoint>(const std::string& host)> resolve);
+
 class Transport {
  public:
   // `legacy`, when set and true, makes requests and header lookups use the protocol's
@@ -146,9 +149,14 @@ class Transport {
   // and then that answer throws as an Error with the server's detail.
   std::unique_ptr<BodyReader> Open(http::request<http::string_body> request, const ChunkSource* chunks = nullptr,
                                    std::chrono::milliseconds timeout = std::chrono::milliseconds(0));
-  // The whole exchange.
+  // The whole exchange. `partial`, when given, has the answer's status and headers as soon as
+  // they are read, also when the body then fails.
   Reply Exchange(http::request<http::string_body> request, const ChunkSource* chunks = nullptr,
-                 std::chrono::milliseconds timeout = std::chrono::milliseconds(0));
+                 std::chrono::milliseconds timeout = std::chrono::milliseconds(0), Reply* partial = nullptr);
+
+  // Shared by a client's connections: whether the server sent any of them an HTTP answer, or
+  // part of one (Error::answered).
+  void SetHeard(std::shared_ptr<std::atomic<bool>> heard) { heard_ = std::move(heard); }
 
   // While a request of this connection waits for the server (for its answer to begin, or
   // for more of it), `check` is asked every check->every() whether to wait on; an answer
@@ -158,9 +166,10 @@ class Transport {
   void SetWaitCheck(std::shared_ptr<const WaitCheck> check) { wait_check_ = std::move(check); }
 
   // Bounds requests sent without a `timeout`, until cleared (ConnectOptions::login_timeout).
-  // AnswerWithin: each try of a request, from when it is sent, header and body each; opening
+  // AnswerWithin: each try of a request, from when it is sent to the end of its answer; opening
   // the connection has the connect timeout, and server_resuming answers are retried as ever.
-  // AnswerBy: everything, opening the connection included, until this moment.
+  // AnswerBy: everything, opening the connection included, until this moment, moved on by the
+  // time that looking the host name up took.
   void AnswerWithin(std::chrono::milliseconds limit) { answer_within_ = limit; }
   void AnswerBy(std::chrono::steady_clock::time_point moment) { answer_by_ = moment; }
   void ClearAnswerLimit() {
@@ -179,9 +188,20 @@ class Transport {
  private:
   friend class BodyReader;
 
+  std::unique_ptr<BodyReader> OpenWaiting(http::request<http::string_body> request, const ChunkSource* chunks,
+                                          std::chrono::milliseconds timeout);
   std::unique_ptr<BodyReader> OpenOnce(http::request<http::string_body> request, const ChunkSource* chunks,
                                        std::chrono::milliseconds timeout);
+  // A failure thrown on, saying whether the server had answered before.
+  template <class F>
+  auto Marked(F&& f);
   void Connect();
+  // Opens a TCP connection to the first of `addresses` that takes one before `due`.
+  boost::system::error_code ConnectAny(std::vector<net::ip::tcp::endpoint> addresses,
+                                       std::chrono::steady_clock::time_point due,
+                                       std::unique_ptr<net::ip::tcp::socket>& connected);
+  // A TLS error of the connection there is, as the error to throw.
+  Error TlsError(const boost::system::error_code& ec, std::string_view during) const;
   void Drop();
   // Whether nothing is there to read right now: no bytes buffered unparsed, none pending in
   // TLS, none readable on the socket (a read would wait).
@@ -218,6 +238,10 @@ class Transport {
   uint64_t generation_ = 0;  // bumped on every drop, so a stale BodyReader can tell
   BodyReader* active_ = nullptr;
   std::chrono::steady_clock::time_point deadline_{};
+  // When the answer to the request sent last is due, to its end (AnswerWithin, AnswerBy).
+  std::chrono::steady_clock::time_point answer_due_{};
+  bool certificate_asked_ = false;  // the server's handshake asked for a client certificate
+  std::shared_ptr<std::atomic<bool>> heard_ = std::make_shared<std::atomic<bool>>(false);
   std::chrono::milliseconds answer_within_{0};
   std::chrono::steady_clock::time_point answer_by_{};
   std::shared_ptr<const std::atomic<bool>> legacy_;
