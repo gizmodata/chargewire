@@ -7,6 +7,24 @@ spec's version is the repository's version.
 
 ## [Unreleased]
 
+### Added
+
+- C++ client: `ConnectOptions::login_timeout` (off by default) bounds the wait for a server that takes
+  the connection and never answers: the discovery request, opening its connection included, and each
+  try of a sign-in or a session's creation (those at least `min_sign_in_wait`, 30 s, since a server
+  that resumes may hold one). It never cuts short a statement, the retries for a resuming server or a
+  person's browser sign-in. With it, a lazy connect (`connect_lazily_when_stopped`) reports a server it
+  could not reach at once, instead of trying a second time and taking twice as long.
+- C++ client: `Error::failure()` says why a server could not be reached (host name not found, nothing
+  listening, no answer, no TLS, an untrusted, expired, not yet valid or wrong-name certificate, another
+  web server) and `Error::technical()` gives the system's or OpenSSL's own words, for programs that
+  explain the error themselves. Codes, statuses and texts are as before.
+
+### Fixed
+
+- C++ client: an answer with no body that also closes the connection (`Content-Length: 0`,
+  `Connection: close`) crashed the client.
+
 ## [2.7.1] - 2026-12-11
 
 ### Fixed

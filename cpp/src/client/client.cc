@@ -94,7 +94,7 @@ Error ProblemOf(int status, const std::string& body, const std::string& content_
     if (auto object = ParseObject(body)) return Error::FromProblem(status, *object);
   }
   std::string detail = body.empty() ? "HTTP " + std::to_string(status) : body.substr(0, 500);
-  return Error(status, CodeForStatus(status), detail);
+  return Error(status, CodeForStatus(status), detail).With(Failure::kNotChargewire);
 }
 
 Error ProblemOf(const Reply& reply) { return ProblemOf(reply.status, reply.body, reply.ContentType()); }
@@ -253,7 +253,8 @@ Error Error::FromProblem(int status, const json::object& problem) {
   int effective = status;
   if (auto value = Integer(problem, "status"); value && status == 0) effective = static_cast<int>(*value);
   std::string code = String(problem, "code");
-  if (code.empty()) code = CodeForStatus(effective);
+  const bool has_code = !code.empty();
+  if (!has_code) code = CodeForStatus(effective);
   std::string detail = String(problem, "detail");
   if (detail.empty()) detail = String(problem, "title");
   if (detail.empty()) detail = code;
@@ -262,6 +263,7 @@ Error Error::FromProblem(int status, const json::object& problem) {
   error.request_id_ = String(problem, "request_id");
   error.reason_ = String(problem, "reason");
   error.cancel_reason_ = String(problem, "cancel_reason");
+  if (!has_code) error.failure_ = Failure::kNotChargewire;  // every Chargewire problem has one (spec §11)
   return error;
 }
 
@@ -377,6 +379,7 @@ class ClientCore {
     std::call_once(dialect_once, [this] {
       Transport probe(options.host, options.port, tls, options.connect_timeout);
       probe.SetWaitCheck(wait_check);
+      LimitDiscovery(probe);
       Reply current = probe.Exchange(Request(http::verb::get, options.base_path, false));
       auto object = current.status == 200 ? ParseObject(current.body) : std::nullopt;
       if (object && String(*object, "protocol") == "chargewire") {
@@ -390,6 +393,21 @@ class ClientCore {
         legacy->store(true);
       }
     });
+  }
+
+  // What login_timeout bounds: a discovery request, opening its connection included; and each
+  // try of a sign-in or a session's creation, which a server that resumes may hold for a while.
+  void LimitDiscovery(Transport& transport) const {
+    if (options.login_timeout.count() > 0) transport.AnswerBy(std::chrono::steady_clock::now() + options.login_timeout);
+  }
+  void LimitSignIn(Transport& transport) const {
+    if (options.login_timeout.count() > 0) transport.AnswerWithin(std::max(options.login_timeout, options.min_sign_in_wait));
+  }
+  // The connection sign-ins use (auth_mutex held).
+  Transport& AuthTransport() {
+    if (!auth_transport) auth_transport = NewTransport();
+    LimitSignIn(*auth_transport);
+    return *auth_transport;
   }
 
   const std::string& BasePath() {
@@ -425,12 +443,12 @@ class ClientCore {
     auto request = Request(http::verb::post, V1("/auth/token"), false);
     SetJson(request, body);
     std::lock_guard lock(auth_mutex);
-    if (!auth_transport) auth_transport = NewTransport();
-    Reply reply = auth_transport->Exchange(std::move(request));
+    Reply reply = AuthTransport().Exchange(std::move(request));
     if (reply.status != 200) throw ProblemOf(reply);
     auto object = ParseObject(reply.body);
     if (!object || String(*object, "access_token").empty()) {
-      throw Error(reply.status, "client_protocol_error", "the sign-in answer has no access_token");
+      throw Error(reply.status, "client_protocol_error", "the sign-in answer has no access_token")
+          .With(Failure::kNotChargewire);
     }
     std::lock_guard token_lock(token_mutex);
     token = String(*object, "access_token");
@@ -492,8 +510,14 @@ class ClientCore {
       object = std::move(dialect_document);
       dialect_document.reset();
     } else {
-      if (!auth_transport) auth_transport = NewTransport();
-      Reply reply = auth_transport->Exchange(Request(http::verb::get, base, false));
+      Transport& transport = AuthTransport();
+      transport.ClearAnswerLimit();
+      LimitDiscovery(transport);
+      struct Clear {
+        Transport& t;
+        ~Clear() { t.ClearAnswerLimit(); }
+      } clear{transport};
+      Reply reply = transport.Exchange(Request(http::verb::get, base, false));
       if (reply.status == 200) object = ParseObject(reply.body);
     }
     capabilities.emplace();
@@ -519,13 +543,16 @@ class ClientCore {
 
   // Lazy connect (§11.2, ConnectOptions::connect_lazily_when_stopped): whether sign-ins and new
   // sessions wait for the first request that does work. A discovery that fails decides
-  // nothing: the client connects as usual, and the sign-in reports what is wrong.
+  // nothing: the client connects as usual, and the sign-in reports what is wrong. With a
+  // login_timeout a server that was not reached is reported at once: asking again would wait
+  // as long again.
   bool ConnectLazily() {
     if (!options.connect_lazily_when_stopped) return false;
     std::lock_guard lock(auth_mutex);
     try {
       AskDiscovery();
-    } catch (const Error&) {
+    } catch (const Error& e) {
+      if (options.login_timeout.count() > 0 && e.IsTransport()) throw;
       return false;
     }
     return stopped;
@@ -589,13 +616,15 @@ class SessionCore : public std::enable_shared_from_this<SessionCore> {
   // POST /sessions (§5.1): this session's id, idle timeout and connection.
   void Create(const json::object& options) {
     auto created = client->NewTransport();
+    client->LimitSignIn(*created);
     auto request = client->Request(http::verb::post, client->V1("/sessions"), true);
     ClientCore::SetJson(request, json::object{{"options", options}});
     Reply reply = created->Exchange(std::move(request));
     if (reply.status != 201 && reply.status != 200) throw ProblemOf(reply);
     auto object = ParseObject(reply.body);
     if (!object || String(*object, "session_id").empty()) {
-      throw Error(reply.status, "client_protocol_error", "the session answer has no session_id");
+      throw Error(reply.status, "client_protocol_error", "the session answer has no session_id")
+          .With(Failure::kNotChargewire);
     }
     id = String(*object, "session_id");
     idle_timeout_s = Integer(*object, "idle_timeout_s").value_or(0);
@@ -616,6 +645,7 @@ class SessionCore : public std::enable_shared_from_this<SessionCore> {
     }
     read_only = ConfirmsReadOnly(*object);
     if (const auto* value = object->if_contains("options"); value && value->is_object()) session_options = value->as_object();
+    created->ClearAnswerLimit();
     transport = std::move(created);  // kept for the session's statements
   }
   // Whether a session document, or the answer to an options request, shows read_only true.
@@ -1986,13 +2016,16 @@ Client::~Client() = default;
 const ConnectOptions& Client::options() const { return core_->options; }
 
 Discovery Client::Discover() {
+  const std::string& base = core_->BasePath();
   auto transport = core_->NewTransport(kNoTimeout, /*resume=*/false);  // never answered server_resuming
-  Reply reply = transport->Exchange(core_->Request(http::verb::get, core_->BasePath(), false));
+  core_->LimitDiscovery(*transport);
+  Reply reply = transport->Exchange(core_->Request(http::verb::get, base, false));
   if (reply.status != 200) throw ProblemOf(reply);
   auto object = ParseObject(reply.body);
   const std::string protocol = object ? String(*object, "protocol") : std::string();
   if (protocol != "chargewire" && !(core_->legacy->load() && detail::IsLegacyProtocol(protocol))) {
-    throw Error(reply.status, "client_protocol_error", BaseUrl(core_->options) + " is not a Chargewire server");
+    throw Error(reply.status, "client_protocol_error", BaseUrl(core_->options) + " is not a Chargewire server")
+        .With(Failure::kNotChargewire);
   }
   Discovery discovery;
   discovery.document = *object;
@@ -2059,8 +2092,7 @@ BrowserSignInFlow Client::StartBrowserSignIn(const std::string& return_to) {
   if (!return_to.empty()) body["return_to"] = return_to;
   ClientCore::SetJson(request, body);
   std::lock_guard lock(core_->auth_mutex);
-  if (!core_->auth_transport) core_->auth_transport = core_->NewTransport();
-  Reply reply = core_->auth_transport->Exchange(std::move(request));
+  Reply reply = core_->AuthTransport().Exchange(std::move(request));
   if (reply.status != 201) throw ProblemOf(reply);
   auto object = ParseObject(reply.body);
   BrowserSignInFlow flow;
@@ -2072,7 +2104,8 @@ BrowserSignInFlow Client::StartBrowserSignIn(const std::string& return_to) {
     flow.expires_at = String(*object, "expires_at");
   }
   if (flow.flow_id.empty() || flow.poll_secret.empty() || flow.authorize_url.empty()) {
-    throw Error(reply.status, "client_protocol_error", "the browser sign-in answer lacks flow_id, poll_secret or authorize_url");
+    throw Error(reply.status, "client_protocol_error", "the browser sign-in answer lacks flow_id, poll_secret or authorize_url")
+        .With(Failure::kNotChargewire);
   }
   return flow;
 }
@@ -2083,8 +2116,7 @@ bool Client::PollBrowserSignIn(const BrowserSignInFlow& flow) {
   Reply reply;
   {
     std::lock_guard lock(core_->auth_mutex);
-    if (!core_->auth_transport) core_->auth_transport = core_->NewTransport();
-    reply = core_->auth_transport->Exchange(std::move(request));
+    reply = core_->AuthTransport().Exchange(std::move(request));
   }
   if (reply.status != 200) throw ProblemOf(reply);
   auto object = ParseObject(reply.body);

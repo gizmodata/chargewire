@@ -80,6 +80,18 @@ struct ConnectOptions {
   // Bounds the TCP connection and the TLS handshake only, never a request: a sign-in a server
   // holds while it resumes (spec §11.2, up to 25 s) is still answered.
   std::chrono::milliseconds connect_timeout{10000};
+  // Bounds the wait for answers while connecting; 0 (the default): none, a server that takes the
+  // connection and says nothing is waited for without end. When set:
+  // - the client's first request, its discovery request, is answered within this time, opening
+  //   its connection included. A sign-in or a new session that finds it unanswered fails with
+  //   that error; without this limit a lazy connect (below) asks a second time.
+  // - every try of a sign-in request and of a session's creation is answered within this time
+  //   or min_sign_in_wait, whichever is longer: a server that resumes may hold a sign-in up to
+  //   25 s (spec §11.2). Its server_resuming answers are retried for resume_timeout as ever,
+  //   and a browser sign-in waits for the person as long as SignInWithBrowser says.
+  // Statements and their results are never bounded by it.
+  std::chrono::milliseconds login_timeout{0};
+  std::chrono::milliseconds min_sign_in_wait{30000};
   // How long to keep sending a request again that the server answers with server_resuming
   // (spec §11.2: a stopped server starting again), waiting its Retry-After (3 s when it
   // sends none, at least 1 s, at most 60 s) between attempts; then the call throws that error. Every
@@ -115,6 +127,26 @@ std::string BaseUrl(const ConnectOptions& options);
 
 // ---- Errors ----
 
+// What went wrong while reaching a server, for a caller that explains it in its own words
+// (Error::failure). An open list: treat a value you don't know as kNone.
+enum class Failure {
+  kNone,                    // not a failure to reach the server, or not known
+  kHostNotFound,            // the host name was not resolved
+  kConnectFailed,           // nothing accepted the connection (refused, unreachable)
+  kConnectTimedOut,         // nothing accepted the connection in time
+  kHandshakeTimedOut,       // accepted, but the TLS handshake was not answered in time
+  kNoAnswer,                // accepted, but a request was not answered in time
+  kNotTls,                  // the server answered the TLS handshake without TLS
+  kHandshakeClosed,         // the server closed the connection during the TLS handshake
+  kCertificateUntrusted,    // no trusted certificate authority signed the server's certificate
+  kCertificateExpired,      // it, or a CA certificate above it, has expired
+  kCertificateNotYetValid,  // it, or a CA certificate above it, is not valid yet
+  kCertificateWrongName,    // it does not name the host connected to
+  kCertificateRefused,      // it does not verify for another reason (technical() says which)
+  kNoHttpAnswer,            // the connection ended, or brought no HTTP, where an answer was due
+  kNotChargewire,           // an HTTP answer, but not one a Chargewire server gives
+};
+
 class Error : public std::runtime_error {
  public:
   Error(int status, std::string code, std::string detail);
@@ -133,6 +165,11 @@ class Error : public std::runtime_error {
   const std::string& reason() const { return reason_; }
   const std::string& cancel_reason() const { return cancel_reason_; }  // a cancelled statement's
 
+  // What went wrong while reaching the server, and the system's, OpenSSL's or the HTTP parser's
+  // own words for it ("Connection refused", "certificate has expired"), when there are any.
+  Failure failure() const { return failure_; }
+  const std::string& technical() const { return technical_; }
+
   // A statement that was cancelled (by a client, a timeout, a kill, ...).
   bool IsCancelled() const { return code_ == "statement_cancelled" || code_ == "statement_timeout"; }
   // A failure to reach the server at all (nothing was sent or answered).
@@ -141,6 +178,11 @@ class Error : public std::runtime_error {
   // A problem document (spec §11) as an Error.
   static Error FromProblem(int status, const json::object& problem);
   void set_cancel_reason(std::string reason) { cancel_reason_ = std::move(reason); }
+  Error&& With(Failure failure, std::string technical = {}) && {
+    failure_ = failure;
+    technical_ = std::move(technical);
+    return std::move(*this);
+  }
 
  private:
   int status_;
@@ -150,6 +192,8 @@ class Error : public std::runtime_error {
   std::string request_id_;
   std::string reason_;
   std::string cancel_reason_;
+  Failure failure_ = Failure::kNone;
+  std::string technical_;
 };
 
 // ---- Documents ----

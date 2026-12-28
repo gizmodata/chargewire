@@ -157,6 +157,17 @@ class Transport {
   // that).
   void SetWaitCheck(std::shared_ptr<const WaitCheck> check) { wait_check_ = std::move(check); }
 
+  // Bounds requests sent without a `timeout`, until cleared (ConnectOptions::login_timeout).
+  // AnswerWithin: each try of a request, from when it is sent, header and body each; opening
+  // the connection has the connect timeout, and server_resuming answers are retried as ever.
+  // AnswerBy: everything, opening the connection included, until this moment.
+  void AnswerWithin(std::chrono::milliseconds limit) { answer_within_ = limit; }
+  void AnswerBy(std::chrono::steady_clock::time_point moment) { answer_by_ = moment; }
+  void ClearAnswerLimit() {
+    answer_within_ = {};
+    answer_by_ = {};
+  }
+
   // Closes the connection (the next request opens a new one).
   void Close();
   // Connected, with no response left to read: fit for another request, from anyone.
@@ -181,6 +192,9 @@ class Transport {
   void WithStream(F&& f);
   void SetTimeout(std::chrono::milliseconds timeout);
   void ArmWaitCheck(std::chrono::milliseconds after);
+  // When an answer awaited from now on is due (AnswerWithin, AnswerBy); the epoch: no limit.
+  std::chrono::steady_clock::time_point AnswerDue() const;
+  std::chrono::steady_clock::time_point ConnectDue() const;
   [[noreturn]] void Fail(std::string_view what, const boost::system::error_code& ec);
 
   std::string host_;
@@ -204,6 +218,8 @@ class Transport {
   uint64_t generation_ = 0;  // bumped on every drop, so a stale BodyReader can tell
   BodyReader* active_ = nullptr;
   std::chrono::steady_clock::time_point deadline_{};
+  std::chrono::milliseconds answer_within_{0};
+  std::chrono::steady_clock::time_point answer_by_{};
   std::shared_ptr<const std::atomic<bool>> legacy_;
   std::shared_ptr<const WaitCheck> wait_check_;
   bool Legacy() const { return legacy_ && legacy_->load(); }

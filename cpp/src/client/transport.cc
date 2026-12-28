@@ -113,6 +113,49 @@ bool IsTlsError(const boost::system::error_code& ec) {
   return ec.category() == net::error::get_ssl_category();
 }
 
+// Whether a failed handshake says that what the server sent is not TLS (a plain HTTP server
+// answers the client's first message with an HTTP error).
+bool IsNotTls(const boost::system::error_code& ec) {
+  if (!IsTlsError(ec)) return false;
+  switch (ERR_GET_REASON(static_cast<unsigned long>(ec.value()))) {
+    case SSL_R_WRONG_VERSION_NUMBER:
+    case SSL_R_PACKET_LENGTH_TOO_LONG:
+    case SSL_R_HTTP_REQUEST:
+#ifdef SSL_R_BAD_RECORD_TYPE
+    case SSL_R_BAD_RECORD_TYPE:
+#endif
+      return true;
+    default:
+      return false;
+  }
+}
+
+// What OpenSSL's verification result says about the server's certificate.
+Failure FailureOfCertificate(int verify_error) {
+  switch (verify_error) {
+    case X509_V_ERR_CERT_HAS_EXPIRED:
+      return Failure::kCertificateExpired;
+    case X509_V_ERR_CERT_NOT_YET_VALID:
+      return Failure::kCertificateNotYetValid;
+    case X509_V_ERR_HOSTNAME_MISMATCH:
+    case X509_V_ERR_IP_ADDRESS_MISMATCH:
+      return Failure::kCertificateWrongName;
+    case X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT:
+    case X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY:
+    case X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE:
+    case X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT:
+    case X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN:
+    case X509_V_ERR_CERT_UNTRUSTED:
+    // A trusted certificate has the signer's name, but not its key.
+    case X509_V_ERR_CERT_SIGNATURE_FAILURE:
+    case X509_V_ERR_AKID_SKID_MISMATCH:
+    case X509_V_ERR_AKID_ISSUER_SERIAL_MISMATCH:
+      return Failure::kCertificateUntrusted;
+    default:
+      return Failure::kCertificateRefused;
+  }
+}
+
 // ---- server_resuming (spec §11.2) ----
 
 constexpr auto kDefaultResumeWait = std::chrono::seconds(3);
@@ -415,7 +458,8 @@ std::size_t BodyReader::Read(char* out, std::size_t size) {
       done_ = true;
       if (IsTlsError(ec)) throw TlsFailure(ec, transport_.Origin(), "the TLS connection to");
       throw Error(0, "client_connection_failed",
-                  "the connection to " + transport_.Origin() + " ended in the middle of a response: " + ec.message());
+                  "the connection to " + transport_.Origin() + " ended in the middle of a response: " + ec.message())
+          .With(ec == beast::error::timeout ? Failure::kNoAnswer : Failure::kNone, ec.message());
     }
     filled += got;
     if (parser_->is_done()) {
@@ -440,6 +484,17 @@ std::string BodyReader::ReadAll() {
 }
 
 // ---- Transport ----
+
+std::chrono::steady_clock::time_point Transport::AnswerDue() const {
+  if (answer_by_ != std::chrono::steady_clock::time_point{}) return answer_by_;
+  if (answer_within_.count() > 0) return std::chrono::steady_clock::now() + answer_within_;
+  return {};
+}
+
+std::chrono::steady_clock::time_point Transport::ConnectDue() const {
+  const auto due = std::chrono::steady_clock::now() + connect_timeout_;
+  return answer_by_ == std::chrono::steady_clock::time_point{} ? due : std::min(due, answer_by_);
+}
 
 constexpr std::size_t kReadBuffer = 64 * 1024;  // what one http::async_read_some takes at most
 
@@ -565,9 +620,10 @@ void Transport::Fail(std::string_view what, const boost::system::error_code& ec)
   Drop();
   if (IsTlsError(ec)) throw TlsFailure(ec, Origin(), "the TLS connection to");
   if (ec == beast::error::timeout) {
-    throw Error(0, "client_connection_failed", std::string(what) + " " + Origin() + " timed out");
+    throw Error(0, "client_connection_failed", std::string(what) + " " + Origin() + " timed out").With(Failure::kNoAnswer);
   }
-  throw Error(0, "client_connection_failed", std::string(what) + " " + Origin() + " failed: " + ec.message());
+  throw Error(0, "client_connection_failed", std::string(what) + " " + Origin() + " failed: " + ec.message())
+      .With(Failure::kNoHttpAnswer, ec.message());
 }
 
 void Transport::Connect() {
@@ -582,7 +638,10 @@ void Transport::Connect() {
                              handler(e);
                            });
   });
-  if (ec) throw Error(0, "client_connection_failed", "could not resolve host '" + host_ + "': " + ec.message());
+  if (ec) {
+    throw Error(0, "client_connection_failed", "could not resolve host '" + host_ + "': " + ec.message())
+        .With(Failure::kHostNotFound, ec.message());
+  }
 
   if (tls_) {
     secure_ = std::make_unique<beast::ssl_stream<beast::tcp_stream>>(io_, *tls_);
@@ -590,7 +649,7 @@ void Transport::Connect() {
     plain_ = std::make_unique<beast::tcp_stream>(io_);
   }
   beast::tcp_stream& lowest = secure_ ? beast::get_lowest_layer(*secure_) : *plain_;
-  lowest.expires_after(connect_timeout_);
+  lowest.expires_at(ConnectDue());
   // IPv4 addresses first on Windows: there a refused connection takes about two seconds
   // (Windows retries the SYN), and "localhost" resolves to ::1 before 127.0.0.1, so every
   // connection to a server listening on 127.0.0.1 (the default) waited that long first.
@@ -607,8 +666,13 @@ void Transport::Connect() {
   });
   if (ec) {
     Drop();
-    if (ec == beast::error::timeout) throw Error(0, "client_connection_failed", "connecting to " + Origin() + " timed out");
-    throw Error(0, "client_connection_failed", "could not connect to " + Origin() + ": " + ec.message());
+    if (ec == beast::error::timeout) {
+      throw Error(0, "client_connection_failed", "connecting to " + Origin() + " timed out").With(Failure::kConnectTimedOut);
+    }
+    // The system gave up by itself, sooner than the connect timeout.
+    const Failure failure = ec == net::error::timed_out ? Failure::kConnectTimedOut : Failure::kConnectFailed;
+    throw Error(0, "client_connection_failed", "could not connect to " + Origin() + ": " + ec.message())
+        .With(failure, ec.message());
   }
   lowest.socket().set_option(tcp::no_delay(true), ec);
   // A receive buffer the server can run ahead into: a result stream is read in pieces, and
@@ -626,8 +690,9 @@ void Transport::Connect() {
     }
     // Why the server's certificate was refused here (its revocation, the caller's check), if it was.
     auto refusal = std::make_shared<std::string>();
+    auto failure = std::make_shared<Failure>(Failure::kNone);
     if (SSL_CTX_get_verify_mode(tls_->native_handle()) != SSL_VERIFY_NONE) {
-      secure_->set_verify_callback([host_check = ssl::host_name_verification(tls_name), tls = tls_, refusal](
+      secure_->set_verify_callback([host_check = ssl::host_name_verification(tls_name), tls = tls_, refusal, failure](
                                        bool preverified, ssl::verify_context& verify) mutable {
         X509_STORE_CTX* store = verify.native_handle();
         if (!preverified) {
@@ -635,27 +700,35 @@ void Transport::Connect() {
             const int error = X509_STORE_CTX_get_error(store);
             *refusal = error == X509_V_ERR_CERT_REVOKED ? std::string("its certificate is revoked")
                                                          : std::string(X509_verify_cert_error_string(error));
+            *failure = FailureOfCertificate(error);
           }
           return false;
         }
         if (!host_check(preverified, verify)) {
-          if (refusal->empty()) *refusal = "its certificate does not name the host";
+          if (refusal->empty()) {
+            *refusal = "its certificate does not name the host";
+            *failure = Failure::kCertificateWrongName;
+          }
           return false;
         }
         if (X509_STORE_CTX_get_error_depth(store) == 0) {
           if (std::string why = CheckServerCertificate(*tls, X509_STORE_CTX_get_current_cert(store)); !why.empty()) {
             *refusal = std::move(why);
+            *failure = Failure::kCertificateRefused;
             return false;
           }
         }
         return true;
       });
     }
-    lowest.expires_after(connect_timeout_);
+    lowest.expires_at(ConnectDue());
     ec = Run([&](auto handler) { secure_->async_handshake(ssl::stream_base::client, std::move(handler)); });
     if (ec) {
       Drop();
-      if (ec == beast::error::timeout) throw Error(0, "client_tls_failed", "the TLS handshake with " + Origin() + " timed out");
+      if (ec == beast::error::timeout) {
+        throw Error(0, "client_tls_failed", "the TLS handshake with " + Origin() + " timed out")
+            .With(Failure::kHandshakeTimedOut);
+      }
       // A caller that asked about refusals (check_server_certificate, on_server_certificate_refused)
       // is told, and gets server_certificate_refused; any other caller gets the TLS failure as
       // before (client_tls_failed, OpenSSL's reason).
@@ -666,9 +739,14 @@ void Transport::Connect() {
           } catch (...) {
           }
         }
-        throw Error(0, "server_certificate_refused", "the server at " + Origin() + " was refused: " + *refusal);
+        throw Error(0, "server_certificate_refused", "the server at " + Origin() + " was refused: " + *refusal)
+            .With(*failure, *refusal);
       }
-      throw TlsFailure(ec, Origin(), "the TLS handshake with");
+      Error error = TlsFailure(ec, Origin(), "the TLS handshake with");
+      if (!refusal->empty()) throw std::move(error).With(*failure, *refusal);
+      if (IsNotTls(ec)) throw std::move(error).With(Failure::kNotTls, ec.message());
+      // Any other TLS error is one side refusing the other, which the error's text says.
+      throw std::move(error).With(IsTlsError(ec) ? Failure::kNone : Failure::kHandshakeClosed, ec.message());
     }
   }
   lowest.expires_never();
@@ -726,6 +804,9 @@ std::unique_ptr<BodyReader> Transport::Open(http::request<http::string_body> req
       } reset{*this};
       if (timeout.count() > 0 && connected_) {
         deadline_ = started + timeout;
+        WithStream([&](auto&) { SetTimeout(timeout); });
+      } else if (const auto due = AnswerDue(); due != clock::time_point{} && connected_) {
+        deadline_ = due;
         WithStream([&](auto&) { SetTimeout(timeout); });
       }
       reader->replay_ = reader->ReadAll();
@@ -797,6 +878,7 @@ std::unique_ptr<BodyReader> Transport::OpenOnce(http::request<http::string_body>
   for (int attempt = 0;; attempt++) {
     const bool reused = connected_;
     if (!connected_) Connect();
+    if (timeout.count() <= 0) deadline_ = AnswerDue();
     bool sent_chunk = false;
     boost::system::error_code ec;
     try {
@@ -856,7 +938,8 @@ std::unique_ptr<BodyReader> Transport::OpenOnce(http::request<http::string_body>
       if (!reader->parser_->keep_alive()) Drop();
     }
     if (timeout.count() == 0) {
-      WithStream([&](auto&) { SetTimeout(std::chrono::milliseconds(0)); });
+      deadline_ = {};
+      if (connected_) WithStream([&](auto&) { SetTimeout(std::chrono::milliseconds(0)); });
     }
     return reader;
   }
@@ -871,7 +954,7 @@ Reply Transport::Exchange(http::request<http::string_body> request, const ChunkS
   reply.legacy = Legacy();
   reply.status = reader->status();
   reply.headers = reader->headers();
-  deadline_ = deadline;
+  deadline_ = timeout.count() > 0 ? deadline : AnswerDue();
   struct ResetDeadline {
     Transport& t;
     ~ResetDeadline() { t.deadline_ = {}; }
