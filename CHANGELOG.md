@@ -28,6 +28,8 @@ spec's version is the repository's version.
 - C++ client: when a host name has several addresses, one that is dead no longer uses up the whole connect
   timeout: the next is tried after a second (or its share of the timeout, when that is less), without
   giving up the first.
+- C++ client: on Windows, a certificate or key file with a non-ASCII letter in its path
+  (`C:\Users\Zoë\ca.pem`) could not be read.
 - C++ client: a request that ran out of time on a kept-alive connection was sent a second time.
 - C++ client: `SetAccessToken` drops white space after the token (one read from a file), and refuses one with
   a line break or another control character within it (`client_invalid_token`), which was sent as it was

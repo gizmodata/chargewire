@@ -12,7 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
-#include <fstream>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -39,7 +39,12 @@ namespace chargewire::client::detail {
 
 namespace {
 
-bool Readable(const char* path) { return std::ifstream(path).good(); }
+// Opens it as OpenSSL does when it loads it: on Windows, with a UTF-8 name.
+bool Readable(const char* path) {
+  const std::unique_ptr<BIO, decltype(&BIO_free)> file(BIO_new_file(path, "r"), &BIO_free);
+  if (!file) ERR_clear_error();
+  return file != nullptr;
+}
 
 std::string Lower(std::string_view text) {
   std::string out(text);
