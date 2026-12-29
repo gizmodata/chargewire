@@ -53,8 +53,9 @@ inline TestCertificate MakeCertificate(const std::string& name, int from_days, i
   X509_time_adj_ex(X509_getm_notAfter(cert.get()), to_days, 0, nullptr);
   X509_set_pubkey(cert.get(), key.get());
   if (common_name.empty()) common_name = ca ? "Test CA" : "Test server";
-  auto* subject = X509_get_subject_name(cert.get());
-  X509_NAME_add_entry_by_txt(subject, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(common_name.c_str()), -1, -1, 0);
+  std::unique_ptr<X509_NAME, decltype(&X509_NAME_free)> subject(X509_NAME_new(), &X509_NAME_free);
+  X509_NAME_add_entry_by_txt(subject.get(), "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(common_name.c_str()), -1, -1, 0);
+  X509_set_subject_name(cert.get(), subject.get());
   Cert issuer_cert(nullptr, &X509_free);
   Key issuer_key(nullptr, &EVP_PKEY_free);
   if (issuer != nullptr) {
