@@ -103,6 +103,32 @@ TEST(ConnectFailures, ASessionWithATokenIsGivenUpToo) {
   }
 }
 
+// A line break in the token would end its header and start another.
+TEST(ConnectFailures, AnAccessTokenThatWouldBreakItsHeaderIsRefused) {
+  std::atomic<int> sent = 0;
+  StubServer stub([&](const Seen& request, int) {
+    if (request.target.ends_with("/sessions")) sent += request.authorization == "Bearer a-token" ? 1 : 100;
+    return request.method == "GET" ? Discovery() : Created();
+  });
+  wc::Client client(stub.Options());
+  for (const std::string token : {"s3cret\nmore", "s3cret\r\nX-Added: 1", "\ns3cret", "s3cret\tmore", "s3cret\x01", "s3cret\x7Fmore"}) {
+    try {
+      client.SetAccessToken(token);
+      ADD_FAILURE() << "accepted";
+    } catch (const wc::Error& e) {
+      EXPECT_EQ(e.code(), "client_invalid_token");
+      EXPECT_EQ(e.detail().find("s3cret"), std::string::npos) << e.detail();
+    }
+    EXPECT_FALSE(client.SignedIn());
+  }
+  int sessions = 0;
+  for (const std::string end : {"", " ", "\t", "\r\n", "\n", " \n\n"}) {  // read from a file
+    client.SetAccessToken("a-token" + end);
+    EXPECT_NO_THROW(client.CreateSession());
+    EXPECT_EQ(sent, ++sessions);
+  }
+}
+
 TEST(ConnectFailures, WithoutALoginTimeoutNothingChanges) {
   EXPECT_EQ(wc::ConnectOptions{}.login_timeout, 0ms);
   // Longer than the connect timeout, which never bounded an answer.

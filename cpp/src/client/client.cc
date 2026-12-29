@@ -2201,8 +2201,12 @@ std::string Client::BrowserSignInProviderName(const Discovery& discovery) {
 }
 
 void Client::SetAccessToken(const std::string& access_token) {
+  std::string token = access_token.substr(0, access_token.find_last_not_of(" \t\r\n\v\f") + 1);
+  if (std::any_of(token.begin(), token.end(), [](unsigned char c) { return c < 0x20 || c == 0x7F; })) {
+    throw Error(0, "client_invalid_token", "the access token has a line break or another control character in it");
+  }
   std::lock_guard lock(core_->token_mutex);
-  core_->token = access_token;
+  core_->token = std::move(token);
   core_->expires_at = {};
   core_->renew_grant.reset();
   core_->pending_grant.reset();

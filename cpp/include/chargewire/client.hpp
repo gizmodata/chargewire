@@ -510,7 +510,9 @@ class Client {
   // The identity provider's name the server gives for browser sign-in ("Okta"), or empty
   // (the server names none, or has no browser sign-in).
   static std::string BrowserSignInProviderName(const Discovery& discovery);
-  // Uses an access token obtained elsewhere.
+  // Uses an access token obtained elsewhere. White space after it (a token read from a file) is
+  // dropped; one with a control character within it, which would break the request's header, is
+  // refused with Error "client_invalid_token" and never sent.
   void SetAccessToken(const std::string& access_token);
   bool SignedIn() const;
   // The current access token (renewed first when a password or certificate sign-in is
