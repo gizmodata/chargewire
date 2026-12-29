@@ -5,6 +5,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/gizmodata/chargewire"><img src="https://img.shields.io/badge/GitHub-gizmodata%2Fchargewire-blue.svg?logo=Github" alt="GitHub repository"></a>
   <a href="spec/chargewire.md"><img src="https://img.shields.io/badge/spec-2.7.1-31a8db.svg" alt="Spec: 2.7.1"></a>
   <a href="conformance/tests"><img src="https://img.shields.io/badge/conformance-342%20test%20functions-brightgreen.svg" alt="Conformance: 342 test functions"></a>
   <a href="spec/chargewire.md#21-transport"><img src="https://img.shields.io/badge/transport-HTTP%2F1.1%20%2B%20TLS-f15a24.svg" alt="Transport: HTTP/1.1 + TLS"></a>
